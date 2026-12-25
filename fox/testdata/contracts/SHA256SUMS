@@ -1,0 +1,3 @@
+b7fc055df96d5e8e3ac0eb5595d56577b37d0b0c9e994b8d6594ae8fa6832dee  fox/testdata/contracts/common.v1.schema.json
+600441c69bd58217ac70e54ee388262102aa760d718b52b66d9d9f29578e3642  fox/testdata/contracts/request-hash-projection.v1.schema.json
+320eca4bcd95a6d8d1926ac98b104f2bdbbce992b44cdc2627be4d1f1775ac9f  fox/testdata/contracts/safe-report.v1.schema.json

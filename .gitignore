@@ -1,0 +1,20 @@
+# Local binaries, scratch, local archives and execution reports are never committed.
+.fox-work/
+.local-archive/
+reports/
+fox-reports/
+coverage.out
+*.test
+
+# Office drafts and internal review attachments.
+*.docx
+
+# Personal IDE window state and machine SDK choices.
+/.idea/
+
+# Generated Finder directory metadata.
+.DS_Store
+
+# Local environment files never enter source commits.
+.env
+.env.*

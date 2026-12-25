@@ -1,0 +1,37 @@
+config:
+  id: DEMO_httpbin_echo_flow
+  name: Public HTTPBin GET & POST Echo Flow
+  base_url: https://httpbin.org
+  tags: [demo, smoke, positive, readonly]
+  envs: [demo]
+  timeout_ms: 15000
+  variables:
+    serviceName: fox-runner
+
+teststeps:
+  - name: get_query_echo
+    request:
+      method: GET
+      url: /get
+      params:
+        framework: "$serviceName"
+    extract:
+      clientOrigin: $.origin
+    validate:
+      - eq: [status_code, 200, "HTTP 200 OK"]
+      - eq: [$.args.framework, "fox-runner", "query parameter echoed"]
+      - not_empty: [$.origin, "origin IP returned"]
+
+  - name: post_json_echo
+    request:
+      method: POST
+      url: /post
+      headers:
+        X-Demo-Client: "$serviceName"
+      json:
+        origin: "$clientOrigin"
+        items: [1, 2, 3]
+    validate:
+      - eq: [status_code, 200, "HTTP 200 OK"]
+      - eq: [$.json.origin, "$clientOrigin", "extracted origin passed to next step"]
+      - len_eq: [$.json.items, 3, "array payload preserved"]

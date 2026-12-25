@@ -1,0 +1,742 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/eastsheen-dev/fox-runner/schemas/fox-case.schema.json",
+  "title": "Fox Declarative TestCase (YAML / JSON)",
+  "description": "HttpRunner v5-compatible declarative API automation test case schema for the Fox Runner engine.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["config", "teststeps"],
+  "not": {
+    "required": ["parameters"],
+    "properties": {
+      "config": {
+        "required": ["parameters"]
+      }
+    }
+  },
+  "properties": {
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$",
+          "description": "Globally unique case / interface ID (used by `fox run --case` and static catalog manifests)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable display name shown in logs and reports."
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Tags for `fox run --tag` filtering (supports `a,b` OR, `a+b` AND, `!slow` NOT)."
+        },
+        "envs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional supported environments override (defaults to testcase/envs.json)."
+        },
+        "sub_case": {
+          "type": "boolean",
+          "description": "Mark true for reusable sub-cases invoked via `testcase` step; excluded from top-level CLI list."
+        },
+        "require_vars": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Mandatory input variables required when this case is invoked via `testcase` / `CallRefCase`."
+        },
+        "optional_vars": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Optional input variables and their fallback defaults when invoked as a sub-case."
+        },
+        "isolated": {
+          "type": "boolean",
+          "description": "When true, prevents undeclared parent session/config variables from leaking into this sub-case."
+        },
+        "sensitive_vars": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Variable names explicitly marked sensitive for report redaction and catalog metadata."
+        },
+        "export": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Variables exported from this case/sub-case (`CallRefCase` and `fox.entrypoints.json` outputs)."
+        },
+        "base_url": {
+          "type": "string",
+          "description": "Optional base URL override (supports $var / ${ENV(VAR)})."
+        },
+        "config_file": {
+          "type": "string",
+          "description": "Explicit environment config file (overrides automatic `config/{env}/config.json`)."
+        },
+        "config_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "data_file": {
+          "type": "string",
+          "description": "Explicit environment data file (overrides automatic `config/{env}/data.json`)."
+        },
+        "data_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "variables": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Case-level variables; supports ${JSON($.path)}, ${ENV(VAR)}, ${PLATFORM(VAR)}, and built-in functions."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Default HTTP headers applied to every step."
+        },
+        "cookies": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Default HTTP cookies applied to the case session."
+        },
+        "cookie_jar": {
+          "type": "boolean",
+          "description": "Enable or disable automatic session Set-Cookie persistence across steps (defaults to true)."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854,
+          "description": "Default per-request timeout in milliseconds (must be >= 1; defaults to 30000)."
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Safe transport error retry count (defaults to 0)."
+        },
+        "verify_ssl": {
+          "type": "boolean",
+          "description": "Whether to verify TLS certificates (defaults to true)."
+        },
+        "follow_redirects": {
+          "type": "boolean",
+          "description": "Whether to automatically follow 3xx redirects (defaults to true)."
+        },
+        "preserve_redirect_headers": {
+          "type": "boolean",
+          "description": "Whether to forward all request headers across cross-origin 3xx redirects. Defaults to false: only Accept*, Cache-Control, Content-Type, Content-Language, Pragma, User-Agent and tracing headers (traceparent, tracestate, X-Request-Id, X-Trace-Id, X-Correlation-Id) are forwarded."
+        },
+        "proxy": {
+          "type": "string",
+          "description": "Optional HTTP/HTTPS proxy URL."
+        },
+        "ai_providers": { "$ref": "#/definitions/aiProvidersSpec" },
+        "parameters": { "$ref": "#/definitions/parametersSpec" }
+      }
+    },
+    "parameters": { "$ref": "#/definitions/parametersSpec" },
+    "teststeps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": ["request"],
+            "not": { "required": ["testcase"] }
+          },
+          {
+            "required": ["testcase"],
+            "not": {
+              "anyOf": [
+                { "required": ["request"] },
+                { "required": ["loop"] },
+                { "required": ["use_ai"] }
+              ]
+            }
+          }
+        ],
+        "allOf": [
+          {
+            "if": {
+              "required": ["request"],
+              "not": { "required": ["use_ai"] }
+            },
+            "then": {
+              "properties": {
+                "request": {
+                  "required": ["url"],
+                  "not": { "required": ["ai_json"] }
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Step display name (supports ${var} interpolation such as ${name})."
+          },
+          "use_ai": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Bind this HTTP step to a named AI provider under `ai_providers.<name>` (e.g. `deepseek`). Silently omitted when AI evaluation is disabled."
+          },
+          "when": { "$ref": "#/definitions/whenSpec" },
+          "omit_when_skipped": {
+            "type": "boolean",
+            "description": "When true, silently omits this step from reports when its `when` condition evaluates to false (zero `[SKIP]` noise)."
+          },
+          "variables": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "parameters": { "$ref": "#/definitions/parametersSpec" },
+          "always_run": {
+            "type": "boolean",
+            "description": "Run this step even after an earlier failure stops ordinary steps. Still respects when, environment gates and context cancellation."
+          },
+          "continue_on_error": {
+            "type": "boolean",
+            "description": "Continue executing remaining parameter rows (and subsequent steps) when an assertion or request fails."
+          },
+          "request": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["method"],
+            "allOf": [
+              { "not": { "required": ["json", "json_file"] } },
+              { "not": { "required": ["json", "ai_json"] } },
+              { "not": { "required": ["json", "form"] } },
+              { "not": { "required": ["json", "upload"] } },
+              { "not": { "required": ["json", "body_file"] } },
+              { "not": { "required": ["json_file", "ai_json"] } },
+              { "not": { "required": ["json_file", "form"] } },
+              { "not": { "required": ["json_file", "upload"] } },
+              { "not": { "required": ["json_file", "body_file"] } },
+              { "not": { "required": ["ai_json", "form"] } },
+              { "not": { "required": ["ai_json", "upload"] } },
+              { "not": { "required": ["ai_json", "body_file"] } },
+              { "not": { "required": ["json_fields", "form"] } },
+              { "not": { "required": ["json_fields", "upload"] } },
+              { "not": { "required": ["json_fields", "body_file"] } },
+              { "not": { "required": ["form", "body_file"] } },
+              { "not": { "required": ["upload", "body_file"] } }
+            ],
+            "properties": {
+              "method": {
+                "type": "string",
+                "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "get", "post", "put", "delete", "patch", "head", "options"]
+              },
+              "url": {
+                "type": "string",
+                "minLength": 1
+              },
+              "headers": {
+                "description": "Step-level HTTP headers patch (object of key -> scalar/null, or a variable/JSONPath expression such as `$extraHeaders`). Setting a key to `null` deletes that inherited header.",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": ["string", "number", "boolean", "null"]
+                    }
+                  }
+                ]
+              },
+              "cookies": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "Step-level HTTP cookies (overrides session cookies for this request)."
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "json": {
+                "description": "Inline JSON request body."
+              },
+              "json_file": {
+                "type": "string",
+                "description": "Relative JSON template path (e.g. `data/login_by_tel.json`; checks `config/{env}/data/` first)."
+              },
+              "json_fields": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Dot/bracket-path overrides (e.g. `data.detail_list[0].id`, index 0..1024) applied to `json`, `json_file`, or `ai_json`."
+              },
+              "ai_json": { "$ref": "#/definitions/aiJudgeSpec" },
+              "form": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Form fields (`application/x-www-form-urlencoded`, or text parts when combined with `upload`)."
+              },
+              "upload": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/definitions/uploadValue"
+                },
+                "description": "Multipart file upload parts (`field -> filePath | [filePath...] | {path, filename, content_type}`)."
+              },
+              "body_file": {
+                "type": "string",
+                "description": "Raw binary request body file path."
+              },
+              "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9223372036854
+              },
+              "follow_redirects": {
+                "type": "boolean",
+                "description": "Per-step override for automatic 3xx redirect following."
+              },
+              "preserve_redirect_headers": {
+                "type": "boolean",
+                "description": "Per-step override of preserve_redirect_headers (forward all request headers across cross-origin 3xx redirects)."
+              },
+              "fresh_connection": {
+                "type": "boolean",
+                "description": "Disable keep-alive connection reuse for this single step."
+              },
+              "idempotent": {
+                "type": "boolean",
+                "description": "Allow safe transport retry on POST/PUT/PATCH/DELETE even after request bytes were written."
+              }
+            }
+          },
+          "loop": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["max_attempts", "break_path"],
+            "description": "Deterministic `for`-loop controller over an HTTP request step (repeats normal HTTP requests until `break_*` matches, `fail_*` aborts, or `max_attempts` / `total_timeout_ms` expires).",
+            "oneOf": [
+              {
+                "required": ["break_equals"],
+                "not": { "anyOf": [{ "required": ["break_in"] }, { "properties": { "break_not_empty": { "const": true } }, "required": ["break_not_empty"] }] }
+              },
+              {
+                "required": ["break_in"],
+                "not": { "anyOf": [{ "required": ["break_equals"] }, { "properties": { "break_not_empty": { "const": true } }, "required": ["break_not_empty"] }] }
+              },
+              {
+                "required": ["break_not_empty"],
+                "properties": { "break_not_empty": { "const": true } },
+                "not": { "anyOf": [{ "required": ["break_equals"] }, { "required": ["break_in"] }] }
+              }
+            ],
+            "not": { "required": ["fail_equals", "fail_in"] },
+            "properties": {
+              "max_attempts": { "type": "integer", "minimum": 1, "maximum": 1000 },
+              "total_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 9223372036854 },
+              "interval_ms": { "type": "integer", "minimum": 0, "maximum": 9223372036854 },
+              "interval_path": { "type": "string", "minLength": 1 },
+              "initial_delay_ms": { "type": "integer", "minimum": 0, "maximum": 9223372036854 },
+              "initial_delay_var": { "type": "string", "minLength": 1 },
+              "max_interval_ms": { "type": "integer", "minimum": 1, "maximum": 9223372036854 },
+              "break_path": { "type": "string", "minLength": 1 },
+              "break_equals": {},
+              "break_in": { "type": "array", "minItems": 1 },
+              "break_not_empty": { "type": "boolean" },
+              "fail_path": { "type": "string", "minLength": 1 },
+              "fail_equals": {},
+              "fail_in": { "type": "array", "minItems": 1 }
+            }
+          },
+          "extract": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Map of varName (append `?` for optional extraction defaulting to `\"\"`, e.g. `actionType?`) -> JSONPath (`$.data.token`, `body.data.token`), `header:Name`, `cookies.Name` / `cookie:Name`, `status_code`, or `var:<template>`."
+          },
+          "validate": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": false,
+              "properties": {
+                "eq": { "$ref": "#/definitions/twoArgAssert" },
+                "equal": { "$ref": "#/definitions/twoArgAssert" },
+                "equals": { "$ref": "#/definitions/twoArgAssert" },
+                "ne": { "$ref": "#/definitions/twoArgAssert" },
+                "not_equal": { "$ref": "#/definitions/twoArgAssert" },
+                "not_equals": { "$ref": "#/definitions/twoArgAssert" },
+                "gt": { "$ref": "#/definitions/twoArgAssert" },
+                "greater_than": { "$ref": "#/definitions/twoArgAssert" },
+                "ge": { "$ref": "#/definitions/twoArgAssert" },
+                "greater_or_equal": { "$ref": "#/definitions/twoArgAssert" },
+                "greater_or_equals": { "$ref": "#/definitions/twoArgAssert" },
+                "lt": { "$ref": "#/definitions/twoArgAssert" },
+                "less_than": { "$ref": "#/definitions/twoArgAssert" },
+                "le": { "$ref": "#/definitions/twoArgAssert" },
+                "less_or_equal": { "$ref": "#/definitions/twoArgAssert" },
+                "less_or_equals": { "$ref": "#/definitions/twoArgAssert" },
+                "type": { "$ref": "#/definitions/typeAssert" },
+                "type_match": { "$ref": "#/definitions/typeAssert" },
+                "len_eq": { "$ref": "#/definitions/twoArgAssert" },
+                "length_equal": { "$ref": "#/definitions/twoArgAssert" },
+                "len_gt": { "$ref": "#/definitions/twoArgAssert" },
+                "length_greater_than": { "$ref": "#/definitions/twoArgAssert" },
+                "len_ge": { "$ref": "#/definitions/twoArgAssert" },
+                "length_greater_or_equal": { "$ref": "#/definitions/twoArgAssert" },
+                "length_greater_or_equals": { "$ref": "#/definitions/twoArgAssert" },
+                "len_lt": { "$ref": "#/definitions/twoArgAssert" },
+                "length_less_than": { "$ref": "#/definitions/twoArgAssert" },
+                "len_le": { "$ref": "#/definitions/twoArgAssert" },
+                "length_less_or_equal": { "$ref": "#/definitions/twoArgAssert" },
+                "length_less_or_equals": { "$ref": "#/definitions/twoArgAssert" },
+                "contains": { "$ref": "#/definitions/twoArgAssert" },
+                "not_contains": { "$ref": "#/definitions/twoArgAssert" },
+                "startswith": { "$ref": "#/definitions/twoArgAssert" },
+                "starts_with": { "$ref": "#/definitions/twoArgAssert" },
+                "endswith": { "$ref": "#/definitions/twoArgAssert" },
+                "ends_with": { "$ref": "#/definitions/twoArgAssert" },
+                "regex": { "$ref": "#/definitions/twoArgAssert" },
+                "regex_match": { "$ref": "#/definitions/twoArgAssert" },
+                "exists": { "$ref": "#/definitions/oneArgAssert" },
+                "not_exists": { "$ref": "#/definitions/oneArgAssert" },
+                "empty": { "$ref": "#/definitions/oneArgAssert" },
+                "not_empty": { "$ref": "#/definitions/oneArgAssert" },
+                "ai_score": { "$ref": "#/definitions/aiScoreAssert" },
+                "ai_score_ge": { "$ref": "#/definitions/aiScoreAssert" }
+              }
+            }
+          },
+          "testcase": {
+            "type": "string",
+            "description": "Relative YAML/JSON file path or registered Go sub-case ID."
+          },
+          "export": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "sink": { "$ref": "#/definitions/sinkSpec" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "aiProviderEntrySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "base_url": { "type": "string" },
+        "path": { "type": "string" },
+        "model": { "type": "string" },
+        "default_model": { "type": "string" },
+        "api_key": { "type": "string" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "aiProvidersSpec": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "default": { "type": "string" },
+        "providers": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/aiProviderEntrySpec" }
+        }
+      },
+      "additionalProperties": { "$ref": "#/definitions/aiProviderEntrySpec" }
+    },
+    "aiJudgeSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "actual"],
+      "properties": {
+        "model": { "type": "string" },
+        "premise": { "type": "string" },
+        "criteria": { "type": "string" },
+        "question": { "type": "string", "minLength": 1 },
+        "actual": { "type": "string", "minLength": 1 },
+        "expected": { "type": "string" },
+        "context": { "type": "string" },
+        "temperature": { "type": "number" }
+      }
+    },
+    "aiScoreAssert": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0, "maximum": 100 },
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2
+        }
+      ]
+    },
+    "uploadPartObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "filename": { "type": "string" },
+        "content_type": { "type": "string" }
+      }
+    },
+    "uploadSingleItem": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "$ref": "#/definitions/uploadPartObject" }
+      ]
+    },
+    "uploadValue": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "$ref": "#/definitions/uploadPartObject" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/uploadSingleItem" }
+        }
+      ]
+    },
+    "oneArgAssert": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": { "type": "string" }
+        }
+      ]
+    },
+    "twoArgAssert": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 3
+    },
+    "typeAssert": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 3,
+      "items": [
+        { "type": "string" },
+        { "type": "string", "enum": ["string", "str", "number", "int", "int64", "float", "float64", "boolean", "bool", "object", "map", "dict", "array", "slice", "list", "null", "nil"] },
+        { "type": "string" }
+      ]
+    },
+    "whenSpec": {
+      "type": "object",
+      "description": "JMeter `If Controller`-style conditional step predicate. Exactly one operator must be specified.",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "maxProperties": 1,
+      "properties": {
+        "eq": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": [
+            { "type": "string", "minLength": 1 },
+            {}
+          ]
+        },
+        "ne": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": [
+            { "type": "string", "minLength": 1 },
+            {}
+          ]
+        },
+        "in": {
+          "type": "array",
+          "minItems": 2,
+          "items": [
+            { "type": "string", "minLength": 1 },
+            {
+              "anyOf": [
+                { "type": "array", "minItems": 1 },
+                { "not": { "type": "array" } }
+              ]
+            }
+          ],
+          "additionalItems": true
+        },
+        "not_empty": {
+          "type": "string",
+          "minLength": 1
+        },
+        "empty": {
+          "type": "string",
+          "minLength": 1
+        },
+        "and": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/whenSpec" }
+        },
+        "or": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/whenSpec" }
+        },
+        "not": { "$ref": "#/definitions/whenSpec" }
+      }
+    },
+    "sinkColumnSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expr"],
+      "properties": {
+        "header": { "type": "string" },
+        "expr": { "type": "string" }
+      }
+    },
+    "sinkSpec": {
+      "type": "object",
+      "description": "JMeter `Flexible File Writer`-style output sink (`csv`, `jsonl`, or `line`).",
+      "additionalProperties": false,
+      "required": ["path"],
+      "not": { "required": ["columns", "fields"] },
+      "anyOf": [
+        { "required": ["columns"] },
+        { "required": ["fields"] },
+        { "required": ["line"] }
+      ],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "format": { "type": "string", "enum": ["csv", "jsonl", "ndjson", "line", "txt"] },
+        "when": { "type": "string", "enum": ["on_pass", "pass", "always"] },
+        "append": { "type": "boolean" },
+        "no_header": { "type": "boolean" },
+        "bom": { "type": "boolean" },
+        "for_excel": { "type": "boolean" },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/sinkColumnSpec" }
+        },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "line": { "type": "string", "minLength": 1 }
+      }
+    },
+    "parametersSpec": {
+      "description": "HttpRunner v5 compact table (`col1-col2: [[v1, v2], ...]`), inline list of variable maps, `{product: {<axis>: [...]}}` Cartesian product, `{csv: ..., variable_names: [...]}` JMeter CSVDataSet, `{range: {var, start, end}}` sequential generator, or path to JSON/CSV parameters file.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["csv"],
+          "properties": {
+            "csv": { "type": "string", "minLength": 1 },
+            "variable_names": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string" }
+            },
+            "ignore_first_line": { "type": "boolean" },
+            "skip_empty": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "row_id": { "type": "string" },
+            "filter_ids": { "type": "string" },
+            "limit": {
+              "oneOf": [
+                { "type": "integer", "minimum": 0 },
+                { "type": "string", "minLength": 1 }
+              ]
+            },
+            "eval_expressions": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["range"],
+          "properties": {
+            "range": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["var", "start", "end"],
+              "properties": {
+                "var": { "type": "string", "minLength": 1 },
+                "start": { "type": ["integer", "string"] },
+                "end": { "type": ["integer", "string"] },
+                "step": { "type": "integer", "minimum": 1 },
+                "vars": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["product"],
+          "properties": {
+            "product": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "not": {
+            "anyOf": [
+              { "required": ["product"] },
+              { "required": ["csv"] },
+              { "required": ["range"] }
+            ]
+          },
+          "patternProperties": {
+            "^[^-]+(-[^-]+)+$": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "array",
+                "minItems": 2
+              }
+            },
+            "^[^-]+$": {
+              "type": "array",
+              "minItems": 1
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}
