@@ -21,6 +21,42 @@ Unexpanded placeholders in opaque Go containers or raw request fields produce a 
 
 Use [foxgen](../cmd/foxgen/README.md) to produce sanitized HAR flows, YAML drafts and CSV slices, or import [har2ir](har2ir/README.md).
 
+## Concurrent suite runs
+
+Batch runs (`RunSuite`, `RunPlatform`, `fox run`) are serial by default. With concurrency enabled, several cases (scenarios) run at once while the steps inside each case stay strictly sequential, so variable passing is unchanged. Report order, journal order and the returned first error match a serial run, and each case's console log is printed as one block when the case finishes.
+
+The worker count is resolved in this order. Valid values are 1–64; invalid values fail with `ErrConfig`.
+
+1. `runner.WithConcurrency(4)` or `fox run --concurrency 4`
+2. `FOX_CONCURRENCY=4` (empty or whitespace-only `FOX_CONCURRENCY` is treated as unset)
+3. `concurrency` in `envs.json`: the current env's value, else `default`. The nearest file that defines the field decides; when a single suite spans multiple module directories, the minimum effective concurrency across those directories is used (an unconfigured module counts as `1` unless overridden by CLI/API/env).
+4. Default `1`
+
+```json
+{"protectedEnvs": ["pro"], "concurrency": {"default": 4, "pro": 1}}
+```
+
+Tag write cases that share test accounts or devices with `serial` (case-insensitive). The scheduler waits for running cases to finish, runs the serial case alone, then resumes concurrent dispatch. Under stop-on-fail no new case starts after a failure; cases already running finish and are reported. The fox-report JSON `concurrency` field records the worker count; the `fox.safe-report/v1` contract is unchanged.
+
+## Response schema drift validation
+
+`schema_drift` (alias `schema_match`) checks the whole JSON response `$` or any JSONPath subtree (such as `$.data`) against a value-free structural baseline (`fox.response-schema/v1`, recording only field names, normalized JSON types and optionality so it can be committed to Git without sensitive values). Missing required fields, type changes and container changes fail the assertion; unexpected new fields emit a non-blocking `[schema-drift]` warning (deduplicated across array indices and surfaced on the console and in JSON, HTML and JUnit reports), or fail the assertion under `strict: true` / `AssertSchemaDriftStrict`.
+
+```go
+fox.NewStep("detail").GET("/devices/$id").
+    Validate().
+    AssertEqual("$.code", 0).
+    AssertSchemaDrift("$", "schemas/device_detail.schema.json", "prevent response schema drift")
+```
+
+```yaml
+validate:
+  - schema_drift: ["$", "schemas/device_detail.schema.json", "prevent response schema drift"]
+  - schema_drift: {check: "$.data", file: "schemas/device_data.schema.json", strict: true}
+```
+
+Record or refresh baselines on first run or intentional API changes with `fox run --update-schemas` (`WithUpdateSchemas(true)`, `FOX_UPDATE_SCHEMAS=1`; requires Go 1.25+ for `os.Root.Rename` atomic replacement, while read-only drift validation works on Go 1.24+), which merges multi-row and concurrent observations within the run and atomically replaces the baseline inside the workspace `os.Root` boundary only after all extractions, sinks and other assertions on the step succeed (rejected in platform mode). Baselines use static or `{env}` paths (no `$var`) and enforce runtime safety bounds (max depth 64, max 16,384 nodes, max 256 static fields per object, max 2 MiB file size). Dynamic dictionary keys containing emails, phone numbers, entity IDs, high-cardinality maps (>256 keys) or credentials are automatically folded into a wildcard `"values"` schema so baselines and drift diagnostics never leak sensitive keys (mixed objects with both `"fields"` and `"values"` still detect unexpected new static fields, whereas pure wildcard dictionaries with only `"values"` allow arbitrary keys and validate value structure only). You can also generate baselines offline from captures via `foxgen har2ir --emit-draft draft.yaml --emit-schemas schemas/` (Go 1.25+).
+
 ## Highlights
 
 - **Arbitrary HTTP/HTTPS Targets & Pooled Transport**: `SetBaseURL` and step URLs accept any valid `http://` or `https://` endpoint without host whitelists, backed by per-run pooled HTTP keep-alive transports (`WithFreshConnection()`, `WithProxy`/`FOX_PROXY`, `FollowRedirects`, and safe retry gating that never replays non-idempotent requests after bytes are written unless `.Idempotent()` is declared).

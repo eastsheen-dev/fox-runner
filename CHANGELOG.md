@@ -8,6 +8,21 @@ Until `v1.0.0`, minor releases may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- Case-level concurrent suite runs: `Runner.WithConcurrency`, `fox run
+  --concurrency`, `FOX_CONCURRENCY`, and a per-environment `concurrency` object
+  in `envs.json`. Default stays serial. Steps within a case remain sequential;
+  report and journal order match serial runs.
+- `serial` case tag (`fox.SerialTag`) that runs a case exclusively during a
+  concurrent run.
+- Optional `concurrency` field in the fox-report JSON (`RunReport.Concurrency`).
+- Response schema drift validation (`fox.response-schema/v1`): `AssertSchemaDrift`,
+  `AssertSchemaDriftStrict`, `AssertSchemaDriftInline`, YAML `schema_drift` /
+  `schema_match`, `Runner.WithUpdateSchemas` / `fox run --update-schemas` /
+  `FOX_UPDATE_SCHEMAS` (atomic baseline writes require Go 1.25+; read-only
+  validation supports Go 1.24+), and `foxgen har2ir --emit-schemas`.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

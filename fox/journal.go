@@ -22,6 +22,7 @@ type journalEntry struct {
 	Complete         *bool       `json:"complete,omitempty"`
 	IncompleteReason string      `json:"incompleteReason,omitempty"`
 	CancelledAtMs    int64       `json:"cancelledAtMs,omitempty"`
+	Concurrency      int         `json:"concurrency,omitempty"`
 	Case             *CaseReport `json:"case,omitempty"`
 }
 
@@ -60,12 +61,13 @@ func openReportJournal(reportDir string, rep *RunReport) (*reportJournal, error)
 	started := rep.StartedAt
 	pii := rep.RedactPII
 	j.recordErr(j.writeLine(journalEntry{
-		Type:       "header",
-		RunID:      rep.RunID,
-		Env:        rep.Env,
-		RedactMode: rep.RedactMode,
-		RedactPII:  &pii,
-		StartedAt:  &started,
+		Type:        "header",
+		RunID:       rep.RunID,
+		Env:         rep.Env,
+		RedactMode:  rep.RedactMode,
+		RedactPII:   &pii,
+		StartedAt:   &started,
+		Concurrency: rep.Concurrency,
 	}))
 	return j, j.firstErr
 }
@@ -100,6 +102,7 @@ func (j *reportJournal) closeWithFooter(rep *RunReport) {
 			Complete:         &comp,
 			IncompleteReason: rep.IncompleteReason,
 			CancelledAtMs:    rep.CancelledAtMs,
+			Concurrency:      rep.Concurrency,
 		}))
 	}
 	j.recordErr(j.f.Close())
@@ -176,6 +179,9 @@ func LoadRunReportFile(path string) (*RunReport, error) {
 			if entry.StartedAt != nil {
 				rep.StartedAt = *entry.StartedAt
 			}
+			if entry.Concurrency > 0 {
+				rep.Concurrency = entry.Concurrency
+			}
 		case "case":
 			if entry.Case != nil {
 				rep.Cases = append(rep.Cases, *entry.Case)
@@ -204,6 +210,9 @@ func LoadRunReportFile(path string) (*RunReport, error) {
 			rep.Complete = entry.Complete
 			rep.IncompleteReason = entry.IncompleteReason
 			rep.CancelledAtMs = entry.CancelledAtMs
+			if entry.Concurrency > 0 {
+				rep.Concurrency = entry.Concurrency
+			}
 		}
 	}
 	if sawMidCorrupt {

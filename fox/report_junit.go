@@ -235,10 +235,7 @@ func (r *RunReport) prepareRedactedForJUnit(red *Redactor) (*RunReport, error) {
 		return r, nil
 	}
 	metaUpgrade := redactModeRank(RedactMode(r.RedactMode)) < redactModeRank(junitRed.Mode()) || (junitRed.PII() && !r.RedactPII)
-	scrubbedReason := r.IncompleteReason
-	if scrubbedReason != "" {
-		scrubbedReason = junitRed.ScrubText(scrubbedReason)
-	}
+	scrubbedReason := scrubIncompleteReasonWithCases(junitRed, r.IncompleteReason, r.Cases)
 	needCases := false
 	for i := range r.Cases {
 		if caseNeedsRedaction(&r.Cases[i], junitRed) {

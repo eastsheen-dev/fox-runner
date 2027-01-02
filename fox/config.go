@@ -7,11 +7,15 @@ package fox
 
 import (
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-var globalSubCaseIsolation atomic.Bool
+var (
+	globalSubCaseIsolation atomic.Bool
+	testCaseConfigMu       sync.RWMutex
+)
 
 // SetSubCaseIsolation controls whether CallRefCase sub-cases run in strict
 // variable isolation by default (inheriting only platform variables, declared
@@ -80,14 +84,25 @@ type TestCase struct {
 }
 
 // GetConfig returns the test case configuration, creating a default if nil.
+// Lazy initialization is synchronized so concurrent suite workers sharing a
+// reusable sub-case never race on tc.Config.
 func (tc *TestCase) GetConfig() *Config {
 	if tc == nil {
 		return NewConfig("")
 	}
+	testCaseConfigMu.RLock()
+	cfg := tc.Config
+	testCaseConfigMu.RUnlock()
+	if cfg != nil {
+		return cfg
+	}
+	testCaseConfigMu.Lock()
 	if tc.Config == nil {
 		tc.Config = NewConfig("")
 	}
-	return tc.Config
+	cfg = tc.Config
+	testCaseConfigMu.Unlock()
+	return cfg
 }
 
 // GetSteps returns the ordered test steps.

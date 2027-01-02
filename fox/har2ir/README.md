@@ -24,6 +24,6 @@ return err
 
 ## Boundaries
 
-The streaming reader caps ordinary encoded strings at 256 KiB and skips larger values. It streams multipart payloads through a MIME reader and retains file metadata. File size counts decoded octets. When an exporter already substituted invalid bytes with U+FFFD the original size can only be estimated. Textual Base64 JSON is decoded within the same cap. Response bodies never appear in the output.
+The streaming reader caps ordinary encoded strings at 256 KiB. Oversized request bodies and text responses stop conversion before any output is written. Large opaque binary responses can still be omitted. Multipart file data is streamed and only file metadata is retained. Malformed or truncated forms, more than 1,024 parts, text fields over 256 KiB, or more than 8 MiB of form text abort conversion. These checks also apply when a form is labelled as plain text. File size counts decoded octets. When an exporter already substituted invalid bytes with U+FFFD the original size can only be estimated. Textual Base64 JSON is decoded within the same cap. Response bodies never appear in the output.
 
 Masking is on by default. `strict` removes sensitive values and `off` requires `AllowUnredacted` for unknown business data. Drafts use an inert base URL and placeholder upload paths. Bind environment inputs, review suggested origins and add assertions. Load referenced SubCases through the business project's registration code. No code is executed by the converter.

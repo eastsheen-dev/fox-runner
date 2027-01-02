@@ -106,6 +106,27 @@ func (s *stringSliceFlag) Set(v string) error {
 	return nil
 }
 
+type concurrencyFlag struct {
+	set   bool
+	value int
+	raw   string
+}
+
+func (c *concurrencyFlag) String() string { return c.raw }
+func (c *concurrencyFlag) Set(v string) error {
+	if c.set {
+		return fmt.Errorf("duplicate --concurrency flag is not allowed")
+	}
+	n, err := fox.ParseConcurrencySpec(v)
+	if err != nil {
+		return err
+	}
+	c.set = true
+	c.value = n
+	c.raw = v
+	return nil
+}
+
 // Main runs the fox CLI against os.Args[1:], os.Stdout, and os.Stderr.
 // Unlike library-level Run, Main forces process exit (code 130) if a second
 // SIGINT/SIGTERM arrives after graceful shutdown has already begun.
@@ -260,6 +281,9 @@ func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, onSecon
 	junitSuite := fs.String("junit-suite", strings.TrimSpace(os.Getenv("FOX_JUNIT_SUITE")), "optional JUnit <testsuite> name override")
 	junitClassName := fs.String("junit-classname", strings.TrimSpace(os.Getenv("FOX_JUNIT_CLASSNAME")), "optional JUnit <testcase> classname override")
 	stopOnFail := fs.Bool("stop-on-fail", false, "stop batch run on first failed case")
+	var concFlag concurrencyFlag
+	fs.Var(&concFlag, "concurrency", "cases (scenarios) to run at the same time, base-10 integer 1-64; steps inside a case stay sequential (default: FOX_CONCURRENCY, then envs.json, else 1)")
+	updateSchemas := fs.Bool("update-schemas", false, "record or merge response schema baseline files referenced by schema_drift assertions (disallowed in platform mode)")
 	runID := fs.String("run-id", "", "explicit runId (for platform / CI correlation)")
 	collectionID := fs.String("collection-id", "", "collectionId in fox.safe-report/v1")
 	environmentID := fs.String("environment-id", "", "environmentId in fox.safe-report/v1 (defaults to --env)")
@@ -385,6 +409,14 @@ func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, onSecon
 			ClassName: *junitClassName,
 		}).
 		WithSuppressReportHint(true)
+	if concFlag.set {
+		runner.WithConcurrency(concFlag.value)
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "update-schemas" {
+			runner.WithUpdateSchemas(*updateSchemas)
+		}
+	})
 
 	rep, runErr := runner.RunPlatformContext(execCtx, fox.PlatformRunConfig{
 		RunID:                *runID,

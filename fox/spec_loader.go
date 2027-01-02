@@ -336,10 +336,53 @@ func decodeDeclarativeSpec(raw []byte, formatHint, sourceLabel string) (*declara
 		return nil, fmt.Errorf("unsupported declarative case format %q (expected yaml, yml, or json)", formatHint)
 	}
 
+	if err := checkRawDeclarativeStepConstraints(raw, hint); err != nil {
+		return nil, err
+	}
 	if err := validateDeclarativeSpec(&spec); err != nil {
 		return nil, err
 	}
 	return &spec, nil
+}
+
+func checkRawDeclarativeStepConstraints(raw []byte, hint string) error {
+	var top map[string]any
+	switch hint {
+	case "json":
+		if json.Unmarshal(raw, &top) != nil {
+			return nil
+		}
+	default:
+		if yaml.Unmarshal(raw, &top) != nil {
+			return nil
+		}
+	}
+	rawSteps, ok := top["teststeps"].([]any)
+	if !ok {
+		return nil
+	}
+	for i, item := range rawSteps {
+		sm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		tcVal, hasTC := sm["testcase"]
+		if !hasTC || tcVal == nil {
+			continue
+		}
+		tcStr, _ := tcVal.(string)
+		if strings.TrimSpace(tcStr) == "" {
+			continue
+		}
+		if _, hasValidate := sm["validate"]; hasValidate {
+			stepLabel, _ := sm["name"].(string)
+			if strings.TrimSpace(stepLabel) == "" {
+				stepLabel = fmt.Sprintf("#%d", i+1)
+			}
+			return newFoxErrf(ErrConfig, stepLabel, "step %q: \"testcase\" step cannot specify \"validate\"; declare assertions inside the referenced sub-case", stepLabel)
+		}
+	}
+	return nil
 }
 
 func declarativeExtractNames(step string, extracts map[string]string) (map[string]string, error) {
@@ -792,6 +835,9 @@ func compileSingleStep(idx int, st declarativeStepSpec, rowVars map[string]any, 
 	}
 
 	if ref := strings.TrimSpace(st.TestCase); ref != "" {
+		if len(st.Validate) > 0 {
+			return nil, nil, newFoxErrf(ErrConfig, stepName, "step %q: \"testcase\" step cannot specify \"validate\"; declare assertions inside the referenced sub-case", stepName)
+		}
 		var subCase ITestCase
 		stepFiles := append([]string(nil), stepParamFiles...)
 		ext := strings.ToLower(filepath.Ext(ref))
@@ -1220,11 +1266,164 @@ func applyDeclarativeValidator(vb *ValidateBuilder, rawRule map[string]any) erro
 			}
 			return nil
 
+		case "schema_drift", "schema_match":
+			if op != "schema_drift" && op != "schema_match" {
+				return newFoxErrf(ErrConfig, "", "unknown validate operator %q (use exact lowercase %q)", op, normOp)
+			}
+			check, spec, desc, err := parseSchemaDriftAssertion(normOp, val)
+			if err != nil {
+				return err
+			}
+			if spec.inline != nil {
+				vb.AssertSchemaDriftInline(check, spec.inline, spec.strict, desc)
+			} else if spec.strict {
+				vb.AssertSchemaDriftStrict(check, spec.filePath, desc)
+			} else {
+				vb.AssertSchemaDrift(check, spec.filePath, desc)
+			}
+			return nil
+
 		default:
 			return fmt.Errorf("unknown validate operator %q", op)
 		}
 	}
 	return nil
+}
+
+func parseSchemaDriftAssertion(op string, val any) (string, schemaDriftSpec, string, error) {
+	switch v := val.(type) {
+	case []any:
+		if len(v) < 2 || len(v) > 3 {
+			return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s expects [check, file_or_schema] or [check, file_or_schema, description]", op)
+		}
+		check, ok := v[0].(string)
+		if !ok || strings.TrimSpace(check) == "" || hasNonSpaceControlRune(check) {
+			return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s check selector must be a non-empty string without control characters", op)
+		}
+		var desc string
+		if len(v) == 3 && v[2] != nil {
+			desc, ok = v[2].(string)
+			if !ok {
+				return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s description must be a string", op)
+			}
+		}
+		switch target := v[1].(type) {
+		case string:
+			cleanTarget, pErr := validateStaticBaselineFileSyntax(op, target)
+			if pErr != nil {
+				return "", schemaDriftSpec{}, "", pErr
+			}
+			return strings.TrimSpace(check), schemaDriftSpec{filePath: cleanTarget}, desc, nil
+		case map[string]any:
+			inline, err := ParseResponseSchemaValue(target)
+			if err != nil {
+				return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s inline schema: %v", op, err)
+			}
+			return strings.TrimSpace(check), schemaDriftSpec{inline: inline}, desc, nil
+		default:
+			return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s target must be a baseline file path or inline schema object, got %T", op, v[1])
+		}
+	case map[string]any:
+		check := "$"
+		var spec schemaDriftSpec
+		var desc string
+		var hasFile, hasInline, hasDesc, hasDescription bool
+		for k, raw := range v {
+			switch k {
+			case "check":
+				s, ok := raw.(string)
+				if !ok || strings.TrimSpace(s) == "" || hasNonSpaceControlRune(s) {
+					return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s.check must be a non-empty string without control characters", op)
+				}
+				check = strings.TrimSpace(s)
+			case "file":
+				s, ok := raw.(string)
+				if !ok {
+					return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s.file must be a non-empty string", op)
+				}
+				cleanTarget, pErr := validateStaticBaselineFileSyntax(op+".file", s)
+				if pErr != nil {
+					return "", schemaDriftSpec{}, "", pErr
+				}
+				spec.filePath = cleanTarget
+				hasFile = true
+			case "schema":
+				inline, err := ParseResponseSchemaValue(raw)
+				if err != nil {
+					return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s.schema: %v", op, err)
+				}
+				spec.inline = inline
+				hasInline = true
+			case "strict":
+				b, ok := raw.(bool)
+				if !ok {
+					return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s.strict must be a boolean", op)
+				}
+				spec.strict = b
+			case "desc":
+				hasDesc = true
+				if raw != nil {
+					s, ok := raw.(string)
+					if !ok {
+						return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s.desc must be a string", op)
+					}
+					desc = s
+				}
+			case "description":
+				hasDescription = true
+				if raw != nil {
+					s, ok := raw.(string)
+					if !ok {
+						return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s.description must be a string", op)
+					}
+					desc = s
+				}
+			default:
+				return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s unknown property %q", op, k)
+			}
+		}
+		if hasDesc && hasDescription {
+			return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s object cannot specify both \"desc\" and \"description\"", op)
+		}
+		if hasFile == hasInline {
+			return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s object requires exactly one of \"file\" or \"schema\"", op)
+		}
+		return check, spec, desc, nil
+	default:
+		return "", schemaDriftSpec{}, "", newFoxErrf(ErrConfig, "", "%s expects [check, file_or_schema, desc?] or {check, file|schema, strict?, desc?}", op)
+	}
+}
+
+func validateStaticBaselineFileSyntax(label, raw string) (string, error) {
+	if hasNonSpaceControlRune(raw) {
+		return "", newFoxErrf(ErrConfig, "", "%s baseline file path must not contain control characters", label)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", newFoxErrf(ErrConfig, "", "%s baseline file path must be a non-empty string", label)
+	}
+	if strings.Contains(trimmed, "$") {
+		return "", newFoxErrf(ErrConfig, "", "%s baseline file path %q must not contain runtime variable expressions ($)", label, raw)
+	}
+	lower := strings.ToLower(trimmed)
+	var extLen int
+	switch {
+	case strings.HasSuffix(lower, ".json"), strings.HasSuffix(lower, ".yaml"):
+		extLen = 5
+	case strings.HasSuffix(lower, ".yml"):
+		extLen = 4
+	default:
+		return "", newFoxErrf(ErrConfig, "", "%s baseline file path %q must use .json, .yaml, or .yml extension", label, raw)
+	}
+	stem := trimmed[:len(trimmed)-extLen]
+	lastRune := rune(0)
+	for _, r := range stem {
+		lastRune = r
+	}
+	if stem == "" || lastRune == '/' || lastRune == '\\' || (lastRune >= 0 && lastRune <= ' ') || strings.TrimSpace(string(lastRune)) == "" {
+		return "", newFoxErrf(ErrConfig, "", "%s baseline file path %q must include a non-whitespace filename before extension", label, raw)
+	}
+	return trimmed, nil
 }
 
 func parseAIScoreAssertion(op string, val any) (any, string, error) {

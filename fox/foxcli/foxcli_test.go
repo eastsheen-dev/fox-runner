@@ -248,3 +248,99 @@ func TestFoxCLIInvalidRedactEnvFailsClosed(t *testing.T) {
 		t.Fatalf("explicit --redact mask must override FOX_REDACT, stderr=%s", errBuf.String())
 	}
 }
+
+func TestFoxCLIInvalidConcurrencyFailsClosed(t *testing.T) {
+	suite := func() *fox.Suite {
+		s := fox.NewSuite()
+		if err := s.Register(fox.CaseEntry{ID: "noop", Factory: func() fox.ITestCase {
+			return &fox.TestCase{Config: fox.NewConfig("noop")}
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for _, args := range [][]string{
+		{"run", "--env", "sit", "--concurrency", "0"},
+		{"run", "--env", "sit", "--concurrency", "65"},
+		{"run", "--env", "sit", "--concurrency", "010"},
+		{"run", "--env", "sit", "--concurrency", "0x4"},
+	} {
+		var out, errBuf bytes.Buffer
+		if code := foxcli.Run(args, &out, &errBuf, foxcli.WithSuite(suite())); code != 2 || !strings.Contains(errBuf.String(), "concurrency") {
+			t.Fatalf("%v must exit 2 with a concurrency error, got %d (stderr=%s)", args, code, errBuf.String())
+		}
+	}
+	t.Setenv("FOX_CONCURRENCY", "many")
+	var out, errBuf bytes.Buffer
+	if code := foxcli.Run([]string{"run", "--env", "sit"}, &out, &errBuf, foxcli.WithSuite(suite())); code != 2 || !strings.Contains(errBuf.String(), "FOX_CONCURRENCY") {
+		t.Fatalf("invalid FOX_CONCURRENCY must exit 2, got %d (stderr=%s)", code, errBuf.String())
+	}
+}
+
+func TestFoxCLIUpdateSchemasFlagAndPlatformGuard(t *testing.T) {
+	dir := t.TempDir()
+	suite := fox.NewSuite()
+	if err := suite.Register(fox.CaseEntry{
+		ID:      "cli_schema_case",
+		WorkDir: dir,
+		Factory: func() fox.ITestCase {
+			return &fox.TestCase{
+				Config: fox.NewConfig("cli_schema_case").SetBaseURL("https://cli-schema.test"),
+				TestSteps: []fox.IStep{
+					fox.NewStep("ping").GET("/ping").Validate(),
+				},
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Platform mode (--tenant-id) combined with --update-schemas must exit 2 (ErrConfig).
+	var out, errBuf bytes.Buffer
+	code := foxcli.Run([]string{
+		"run", "--env", "sit",
+		"--tenant-id", "tenant-a", "--project-id", "proj-a", "--module-id", "mod-a",
+		"--update-schemas",
+	}, &out, &errBuf, foxcli.WithSuite(suite))
+	if code != 2 || !strings.Contains(errBuf.String(), "platform mode") {
+		t.Fatalf("expected exit 2 rejecting --update-schemas in platform mode, got %d (stderr=%s)", code, errBuf.String())
+	}
+
+	// Invalid FOX_UPDATE_SCHEMAS fails closed with exit 2 unless overridden by explicit --update-schemas=false.
+	t.Setenv("FOX_UPDATE_SCHEMAS", "invalid_bool")
+	out.Reset()
+	errBuf.Reset()
+	if code := foxcli.Run([]string{"run", "--env", "sit"}, &out, &errBuf, foxcli.WithSuite(suite)); code != 2 {
+		t.Fatalf("invalid FOX_UPDATE_SCHEMAS must exit 2, got %d", code)
+	}
+}
+
+func TestFoxCLIDuplicateAndInvalidConcurrencyFlagsFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	suite := fox.NewSuite()
+	if err := suite.Register(fox.CaseEntry{
+		ID:      "cli_conc_dup",
+		WorkDir: dir,
+		Factory: func() fox.ITestCase {
+			return &fox.TestCase{
+				Config:    fox.NewConfig("cli_conc_dup").SetBaseURL("https://conc-dup.test"),
+				TestSteps: []fox.IStep{fox.NewStep("s").GET("/ok").Validate()},
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"run", "--env", "sit", "--concurrency", "0", "--concurrency", "4"},
+		{"run", "--env", "sit", "--concurrency", "bad", "--concurrency", "2"},
+		{"run", "--env", "sit", "--concurrency", "2", "--concurrency", "4"},
+		{"run", "--env", "sit", "--concurrency=2", "--concurrency=2"},
+	} {
+		var out, errBuf bytes.Buffer
+		code := foxcli.Run(args, &out, &errBuf, foxcli.WithSuite(suite))
+		if code != 2 {
+			t.Fatalf("args %v must fail closed with exit code 2, got %d (stderr=%s)", args, code, errBuf.String())
+		}
+	}
+}
