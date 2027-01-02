@@ -56,7 +56,11 @@ go build -trimpath -buildvcs=false -o .fox-work/fox ./cmd/fox
 - `<base>.html`：单文件离线交互式集合 HTML 报告（支持 `bash` / `pwsh` 双语法安全 cURL 复制）。
 - `<base>.fox-report.json`：完整结构化 `RunReport`（含 `complete`、`incompleteReason`、`redactMode` 及用例级 `state` / `errorKind`）。
 - `<base>.safe-report.json`：严格符合宿主 JSON Schema 的 `fox.safe-report/v1` 平台报告。
-- `<base>.junit.xml`：标准 JUnit XML（含 `errors` / `skipped` 统计、`<properties>` 用例元数据、`<system-out>` 步骤与接口/断言执行流水、120 字精简失败 `message` 与结构化失败排障正文，便于 Jenkins / GitLab CI / GitHub Actions 解析展示）。
+- `<base>.junit.xml`：标准 JUnit XML（含 `errors` / `skipped` 统计、`<properties>` 用例元数据、`<system-out>` 步骤与接口/断言执行流水、120 字精简失败 `message` 与结构化失败排障正文，便于 Jenkins / GitLab CI / GitHub Actions 解析展示）。可通过 `--junit-http-detail`（或环境变量 `FOX_JUNIT_HTTP_DETAIL`）控制 HTTP 报文展示粒度：
+  - `failure`（默认）：在 `<failure>` / `<error>` 中为所有失败步骤附带请求头、结构化 Multipart 字段或请求体预览以及响应体 2 KB 预览，同时保持成功步骤的 `<system-out>` 紧凑；
+  - `all`：在 `<failure>` / `<error>` 与 `<system-out>` 的每个步骤下均输出请求/响应头与正文预览（适合仅采集 `junit.xml` 的第三方测试平台）；
+  - `none`：省略全部请求/响应头与正文预览，仅保留请求行与断言摘要。
+  - **注意职责边界**：`--junit-http-detail` 仅控制 HTTP 请求/响应头与正文预览的展示粒度（即使设为 `none`，报告仍会保留请求 URL、断言 `Expected`/`Actual`/`Message`、提取变量、导出变量及错误诊断）；敏感信息脱敏由 `--redact`（或 `FOX_REDACT`）独立控制，在 Jenkins 等共享 CI 环境中请务必配合 `--redact mask` 或 `--redact strict` 使用。
 - `<base>.journal.ndjson`：逐用例 `fsync` 增量检查点日志。即使 CI 容器中途被强杀，也可直接从增量日志恢复渲染 HTML 或 JUnit XML 报告：
   ```sh
   ./.fox-work/fox report render --in reports/<YYYY-MM-DD>/<base>/<base>.journal.ndjson

@@ -2581,6 +2581,7 @@ var (
 	exactIncompleteHarvestRespPlaceholderRe = regexp.MustCompile(`^\[redacted response body: incomplete request secret harvest bytes=\d+ sha256=[0-9a-f]{8}\]$`)
 	exactMultipartPayloadPlaceholderRe      = regexp.MustCompile(`^\[REDACTED multipart payload: content-type="(?:unknown|[A-Za-z0-9!#$&.+^_-]+/[A-Za-z0-9!#$&.+^_-]+)?" size=\d+ bytes\]$`)
 	exactBinarySummaryPlaceholderRe         = regexp.MustCompile(`^\[binary body: content-type="(?:unknown|[A-Za-z0-9!#$&.+^_-]+/[A-Za-z0-9!#$&.+^_-]+)?" size=\d+ bytes sha256=(?:[0-9a-f]{8}|[0-9a-f]{64})\]$`)
+	exactJUnitOmittedMultipartPlaceholderRe = regexp.MustCompile(`^\[[a-z0-9!#$&.+^_-]+/[a-z0-9!#$&.+^_-]+; raw payload omitted, size=\d+ bytes\]$`)
 )
 
 func sanitizePlaceholderMediaType(contentType string) string {
@@ -2729,7 +2730,7 @@ func (r *Redactor) redactBodyInner(body, trimmed, contentType string) string {
 	if isFoxMultipartSummaryBody(trimmed) {
 		return r.redactMultipartSummaryBody(body)
 	}
-	if looksLikeRawMultipartPayload(ctLower, []byte(trimmed)) {
+	if isMultipartContentType(contentType) || looksLikeRawMultipartPayload(ctLower, []byte(trimmed)) || looksLikeRawMultipartBody(trimmed) {
 		return r.redactRawMultipartBody(body, contentType)
 	}
 	if strings.Contains(ctLower, "application/x-www-form-urlencoded") {
@@ -4611,7 +4612,7 @@ func (r *Redactor) redactStepReport(st *StepReport, replaceUnsafeTruncated bool)
 		}
 		if len(st.Request.MultipartFields) == 0 && st.Request.Body != "" {
 			trimmedReq := strings.TrimSpace(st.Request.Body)
-			if !isExactFoxRedactedBodyPlaceholder(trimmedReq) && looksLikeRawMultipartPayload(strings.ToLower(ct), []byte(trimmedReq)) {
+			if !isExactFoxRedactedBodyPlaceholder(trimmedReq) && (looksLikeRawMultipartPayload(strings.ToLower(ct), []byte(trimmedReq)) || looksLikeRawMultipartBody(trimmedReq)) {
 				if parsed := parseRawMultipartBounded([]byte(st.Request.Body), ct); parsed.harvestIncomplete {
 					st.requestHarvestIncomplete = true
 					r.markHarvestIncomplete()
@@ -5690,4 +5691,148 @@ func headerValueCI(hdrs map[string]string, want string) string {
 		}
 	}
 	return ""
+}
+
+func isMultipartContentType(contentType string) bool {
+	trimmed := strings.TrimSpace(contentType)
+	if trimmed == "" {
+		return false
+	}
+	if mediaType, _, err := mime.ParseMediaType(trimmed); err == nil {
+		return strings.HasPrefix(strings.ToLower(mediaType), "multipart/")
+	}
+	return strings.Contains(strings.ToLower(trimmed), "multipart/")
+}
+
+func extractSafeMultipartMediaType(contentType string) string {
+	trimmed := strings.TrimSpace(contentType)
+	if trimmed != "" {
+		if mediaType, _, err := mime.ParseMediaType(trimmed); err == nil {
+			mt := strings.ToLower(strings.TrimSpace(mediaType))
+			if strings.HasPrefix(mt, "multipart/") && safeMediaTypeTokenRe.MatchString(mt) {
+				return mt
+			}
+		}
+	}
+	return "multipart/form-data"
+}
+
+func isFoxMultipartSummary(body string) bool {
+	return isFoxMultipartSummaryBody(strings.TrimSpace(body))
+}
+
+func looksLikeRawMultipartBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || isFoxMultipartSummaryBody(trimmed) {
+		return false
+	}
+	if isExactFoxRedactedBodyPlaceholder(trimmed) || exactJUnitOmittedMultipartPlaceholderRe.MatchString(trimmed) {
+		return false
+	}
+	cand, _, overflow := findMultipartBoundaryBounded([]byte(trimmed))
+	return cand != "" || overflow
+}
+
+func sanitizeFoxMultipartSummaryPaths(body string) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(line), `-- file `) {
+			continue
+		}
+		line = multipartSummaryFileName.ReplaceAllStringFunc(line, func(seg string) string {
+			m := multipartSummaryFileName.FindStringSubmatch(seg)
+			if len(m) != 2 {
+				return seg
+			}
+			rawName := m[1]
+			if unq, err := strconv.Unquote(`"` + rawName + `"`); err == nil {
+				rawName = unq
+			}
+			return fmt.Sprintf("filename=%q", safeReportUploadFileName(rawName, ""))
+		})
+		line = multipartSummarySourceRe.ReplaceAllStringFunc(line, func(seg string) string {
+			m := multipartSummarySourceRe.FindStringSubmatch(seg)
+			if len(m) != 2 {
+				return seg
+			}
+			src := strings.TrimSpace(m[1])
+			if src == "in-memory" || !isCrossPlatformAbsPath(src) {
+				return seg
+			}
+			return "(source=" + safeReportUploadFileName("", src) + ")"
+		})
+		lines[i] = line
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (r *Redactor) harvestOutgoingRequestSecrets(fullURL string, headers map[string]string, multipartFields []MultipartFieldRecord, bodyBytes []byte) bool {
+	if r == nil || r.IsOff() {
+		return false
+	}
+	incomplete := false
+	HarvestURLStringSecrets(fullURL, false, func(k string) bool {
+		return isSensitiveOrIdentityFieldName(k, r)
+	}, func(sec string) {
+		r.TrackSecret(sec)
+	})
+	for k, v := range headers {
+		r.trackHeaderSecret(k, v)
+	}
+	for _, mf := range multipartFields {
+		if !mf.IsFile {
+			r.harvestMultipartTextSecret(mf.Name, mf.Value, mf.ContentType)
+		}
+	}
+	if len(multipartFields) == 0 && len(bodyBytes) > 0 {
+		rawCT := headerValueCI(headers, "Content-Type")
+		trimmed := bytes.TrimSpace(bodyBytes)
+		ctLower := strings.ToLower(rawCT)
+		switch {
+		case isMultipartContentType(rawCT) || looksLikeRawMultipartPayload(ctLower, trimmed) || looksLikeRawMultipartBody(string(trimmed)):
+			parsed := parseRawMultipartBounded(bodyBytes, rawCT)
+			for _, p := range parsed.parts {
+				if !p.isFile {
+					r.harvestMultipartTextSecret(p.name, p.value, p.contentType)
+				}
+			}
+			if parsed.harvestIncomplete {
+				incomplete = true
+				r.markHarvestIncomplete()
+			}
+		case (len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')) || strings.Contains(ctLower, "json"):
+			var decoded any
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.UseNumber()
+			if dec.Decode(&decoded) == nil {
+				var visits int
+				r.harvestJSONMapKeySecrets(decoded, false, 0, &visits)
+			}
+		case strings.Contains(ctLower, "application/x-www-form-urlencoded"):
+			harvestDelimitedKVPairs(string(bodyBytes), true, func(k string) bool {
+				return isSensitiveOrIdentityFieldName(k, r)
+			}, func(sec string) {
+				r.TrackSecret(sec)
+			})
+		case strings.Contains(ctLower, "xml") || (len(trimmed) > 0 && trimmed[0] == '<'):
+			_ = r.redactXMLTags(string(bodyBytes))
+		}
+	}
+	return incomplete
+}
+
+func (r *Redactor) harvestHTTPResponseHeaderSecrets(resp *http.Response) {
+	if r == nil || r.IsOff() || resp == nil {
+		return
+	}
+	for _, c := range resp.Cookies() {
+		if c != nil && c.Value != "" {
+			r.TrackSecret(c.Value)
+		}
+	}
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			r.trackHeaderSecret(k, v)
+		}
+	}
 }

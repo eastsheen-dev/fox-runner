@@ -38,6 +38,7 @@ type PlatformRunConfig struct {
 	HTMLReportOut        string
 	JUnitSuiteName       string
 	JUnitClassName       string
+	JUnitHTTPDetail      JUnitHTTPDetailMode
 	CallbackURL          string
 	CallbackToken        string
 	CallbackTokenFile    string
@@ -81,6 +82,9 @@ func (r *Runner) RunPlatformContext(ctx context.Context, cfg PlatformRunConfig, 
 		} else if exec.redactor.IsOff() {
 			exec.redactor = exec.redactor.CloneWith(RedactMask, nil)
 		}
+	}
+	if strings.TrimSpace(string(cfg.JUnitHTTPDetail)) != "" {
+		exec.WithJUnitHTTPDetail(cfg.JUnitHTTPDetail)
 	}
 	if err := exec.envConfigError(); err != nil {
 		return nil, err
@@ -132,13 +136,16 @@ func (r *Runner) RunPlatformContext(ctx context.Context, cfg PlatformRunConfig, 
 	if cfg.HTMLReportOut != "" {
 		exec.WithHTMLReportOut(cfg.HTMLReportOut)
 	}
-	if cfg.JUnitSuiteName != "" || cfg.JUnitClassName != "" {
+	if cfg.JUnitSuiteName != "" || cfg.JUnitClassName != "" || exec.redactor != nil {
 		junitOpts := exec.junitReportOpts
 		if cfg.JUnitSuiteName != "" {
 			junitOpts.SuiteName = cfg.JUnitSuiteName
 		}
 		if cfg.JUnitClassName != "" {
 			junitOpts.ClassName = cfg.JUnitClassName
+		}
+		if junitOpts.Redactor == nil {
+			junitOpts.Redactor = exec.redactor
 		}
 		exec.WithJUnitReportOptions(junitOpts)
 	}

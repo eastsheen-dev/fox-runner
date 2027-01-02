@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -13,18 +14,57 @@ import (
 )
 
 const (
-	junitMaxMessageRunes     = 120
-	junitRespPreviewMaxBytes = 2048
-	junitSystemOutMaxBytes   = 64 * 1024
-	junitSystemErrMaxBytes   = 16 * 1024
+	junitMaxMessageRunes      = 120
+	junitReqPreviewMaxBytes   = 2048
+	junitRespPreviewMaxBytes  = 2048
+	junitHeaderValueMaxBytes  = 512
+	junitMultipartValMaxBytes = 256
+	junitFailureBodyMaxBytes  = 64 * 1024
+	junitSystemOutMaxBytes    = 64 * 1024
+	junitSystemOutAllMaxBytes = 256 * 1024
+	junitSystemErrMaxBytes    = 16 * 1024
 )
 
-// JUnitReportOptions configures metadata overrides and defensive redaction when
-// rendering a RunReport into JUnit XML.
+// JUnitHTTPDetailMode controls how much HTTP request/response payload detail is
+// rendered into JUnit XML (<failure>/<error> diagnostics and <system-out> timelines).
+type JUnitHTTPDetailMode string
+
+const (
+	// JUnitHTTPDetailFailure (default) embeds request headers, request body or
+	// multipart preview, and response body preview inside <failure>/<error> for
+	// failed steps while keeping passed steps compact.
+	JUnitHTTPDetailFailure JUnitHTTPDetailMode = "failure"
+	// JUnitHTTPDetailAll embeds request headers, request body/multipart preview,
+	// and response headers/body preview in both <failure>/<error> and every HTTP
+	// step in <system-out>.
+	JUnitHTTPDetailAll JUnitHTTPDetailMode = "all"
+	// JUnitHTTPDetailNone omits request headers/body and response body previews
+	// from JUnit XML, keeping only method/URL/status summary lines.
+	JUnitHTTPDetailNone JUnitHTTPDetailMode = "none"
+)
+
+// ParseJUnitHTTPDetailMode parses a CLI/env/config JUnit HTTP detail mode
+// ("", "failure", "all", or "none"). Unknown values fail closed with ErrConfig.
+func ParseJUnitHTTPDetailMode(spec string) (JUnitHTTPDetailMode, error) {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "", "failure", "on-failure", "fail":
+		return JUnitHTTPDetailFailure, nil
+	case "all", "full", "always":
+		return JUnitHTTPDetailAll, nil
+	case "none", "off", "summary":
+		return JUnitHTTPDetailNone, nil
+	default:
+		return "", newFoxErrf(ErrConfig, "", "invalid junit http detail mode %q (expected failure, all, or none)", spec)
+	}
+}
+
+// JUnitReportOptions configures metadata overrides, HTTP payload detail level,
+// and defensive redaction when rendering a RunReport into JUnit XML.
 type JUnitReportOptions struct {
-	SuiteName string
-	ClassName string
-	Redactor  *Redactor
+	SuiteName  string
+	ClassName  string
+	Redactor   *Redactor
+	HTTPDetail JUnitHTTPDetailMode
 }
 
 type junitTestSuites struct {
@@ -103,6 +143,10 @@ func (r *RunReport) MarshalJUnitXMLWithOptions(opts JUnitReportOptions) ([]byte,
 	if r == nil {
 		return nil, fmt.Errorf("nil run report")
 	}
+	detailMode, err := ParseJUnitHTTPDetailMode(string(opts.HTTPDetail))
+	if err != nil {
+		return nil, err
+	}
 
 	reportForJUnit, err := r.prepareRedactedForJUnit(opts.Redactor)
 	if err != nil {
@@ -125,8 +169,8 @@ func (r *RunReport) MarshalJUnitXMLWithOptions(opts JUnitReportOptions) ([]byte,
 			Name:       caseName,
 			ClassName:  className,
 			Time:       fmt.Sprintf("%.3f", float64(c.DurationMs)/1000.0),
-			Properties: buildJUnitCaseProperties(reportForJUnit, envName, c),
-			SystemOut:  buildJUnitSystemOut(c),
+			Properties: buildJUnitCaseProperties(reportForJUnit, envName, c, opts.HTTPDetail, detailMode),
+			SystemOut:  buildJUnitSystemOut(c, detailMode),
 			SystemErr:  buildJUnitSystemErr(c),
 		}
 		if c.State == "skipped" {
@@ -141,7 +185,7 @@ func (r *RunReport) MarshalJUnitXMLWithOptions(opts JUnitReportOptions) ([]byte,
 			node := &junitFailure{
 				Message: buildJUnitFailureSummary(c),
 				Type:    sanitizeXMLSingleLine(nonEmptyOr(string(c.ErrorKind), "assertion")),
-				Body:    buildJUnitFailureBody(c),
+				Body:    buildJUnitFailureBody(c, detailMode),
 			}
 			if c.State == "internal_error" {
 				errCount++
@@ -234,18 +278,10 @@ func (r *RunReport) prepareRedactedForJUnit(red *Redactor) (*RunReport, error) {
 	if junitRed == nil || junitRed.IsOff() {
 		return r, nil
 	}
-	metaUpgrade := redactModeRank(RedactMode(r.RedactMode)) < redactModeRank(junitRed.Mode()) || (junitRed.PII() && !r.RedactPII)
 	scrubbedReason := scrubIncompleteReasonWithCases(junitRed, r.IncompleteReason, r.Cases)
-	needCases := false
-	for i := range r.Cases {
-		if caseNeedsRedaction(&r.Cases[i], junitRed) {
-			needCases = true
-			break
-		}
-	}
-	if !needCases && !metaUpgrade && scrubbedReason == r.IncompleteReason {
-		return r, nil
-	}
+	// Always execute an independent output-time redaction pass on a cloned copy
+	// rather than trusting serialized RedactMode/RedactPII flags on imported or
+	// externally constructed reports.
 	cloned := *r
 	cloned.IncompleteReason = scrubbedReason
 	if redactModeRank(RedactMode(r.RedactMode)) < redactModeRank(junitRed.Mode()) {
@@ -254,7 +290,7 @@ func (r *RunReport) prepareRedactedForJUnit(red *Redactor) (*RunReport, error) {
 	if junitRed.PII() {
 		cloned.RedactPII = true
 	}
-	if !needCases || len(r.Cases) == 0 {
+	if len(r.Cases) == 0 {
 		return &cloned, nil
 	}
 	rawCases, err := json.Marshal(r.Cases)
@@ -303,7 +339,7 @@ func collectJUnitCaseStats(steps []StepReport, st *junitCaseStats) {
 	}
 }
 
-func buildJUnitCaseProperties(r *RunReport, envName string, c CaseReport) *junitProperties {
+func buildJUnitCaseProperties(r *RunReport, envName string, c CaseReport, rawDetail JUnitHTTPDetailMode, detailMode JUnitHTTPDetailMode) *junitProperties {
 	var stats junitCaseStats
 	collectJUnitCaseStats(c.Steps, &stats)
 
@@ -318,6 +354,9 @@ func buildJUnitCaseProperties(r *RunReport, envName string, c CaseReport) *junit
 	addProp("env", envName)
 	if rm := nonEmptyOr(c.RedactMode, r.RedactMode); rm != "" && rm != string(RedactOff) {
 		addProp("redact.mode", rm)
+	}
+	if strings.TrimSpace(string(rawDetail)) != "" || detailMode != JUnitHTTPDetailFailure {
+		addProp("junit.http_detail", string(detailMode))
 	}
 	addProp("case.id", c.ID)
 	addProp("case.row", c.RowName)
@@ -340,6 +379,32 @@ func buildJUnitCaseProperties(r *RunReport, envName string, c CaseReport) *junit
 		junitProperty{Name: "assertions.failed", Value: fmt.Sprintf("%d", stats.assertionsFailed)},
 	)
 	return &junitProperties{Properties: props}
+}
+
+type failedStepEntry struct {
+	chain []string
+	step  *StepReport
+}
+
+func collectFailedStepChains(steps []StepReport, prefix []string) []failedStepEntry {
+	var out []failedStepEntry
+	for i := range steps {
+		st := &steps[i]
+		label := nonEmptyOr(strings.TrimSpace(st.Name), nonEmptyOr(st.StepID, fmt.Sprintf("step-%d", i+1)))
+		chain := append(append([]string(nil), prefix...), label)
+		if st.SubCase != nil {
+			subFailed := collectFailedStepChains(st.SubCase.Steps, chain)
+			if len(subFailed) > 0 {
+				out = append(out, subFailed...)
+				continue
+			}
+		}
+		if st.State == "" || st.State == "passed" || st.State == "skipped" {
+			continue
+		}
+		out = append(out, failedStepEntry{chain: chain, step: st})
+	}
+	return out
 }
 
 func findFirstFailedStepChain(steps []StepReport, prefix []string) ([]string, *StepReport) {
@@ -424,7 +489,7 @@ func formatJUnitShortEndpoint(st *StepReport) string {
 	return " [" + strings.Join(parts, " ") + "]"
 }
 
-func buildJUnitFailureBody(c CaseReport) string {
+func buildJUnitFailureBody(c CaseReport, detailMode JUnitHTTPDetailMode) string {
 	var b strings.Builder
 	caseHeader := nonEmptyOr(c.Name, c.ID)
 	if c.ID != "" && c.ID != caseHeader {
@@ -441,9 +506,18 @@ func buildJUnitFailureBody(c CaseReport) string {
 		c.DurationMs,
 	)
 
-	chain, failedStep := findFirstFailedStepChain(c.Steps, nil)
-	if failedStep != nil {
-		fmt.Fprintf(&b, "Failed Step: %s (%dms)\n", strings.Join(chain, " -> "), failedStep.DurationMs)
+	failedEntries := collectFailedStepChains(c.Steps, nil)
+	totalFailed := len(failedEntries)
+	for idx, entry := range failedEntries {
+		if b.Len() > junitFailureBodyMaxBytes+64 {
+			break
+		}
+		failedStep := entry.step
+		if totalFailed > 1 {
+			fmt.Fprintf(&b, "Failed Step [%d/%d]: %s (%dms)\n", idx+1, totalFailed, strings.Join(entry.chain, " -> "), failedStep.DurationMs)
+		} else {
+			fmt.Fprintf(&b, "Failed Step: %s (%dms)\n", strings.Join(entry.chain, " -> "), failedStep.DurationMs)
+		}
 		if failedStep.Request != nil {
 			reqLine := strings.TrimSpace(failedStep.Request.Method + " " + failedStep.Request.URL)
 			var extras []string
@@ -453,10 +527,16 @@ func buildJUnitFailureBody(c CaseReport) string {
 			if failedStep.LoopIterations > 1 {
 				extras = append(extras, fmt.Sprintf("loop=%d", failedStep.LoopIterations))
 			}
+			if len(failedStep.Redirects) > 0 {
+				extras = append(extras, fmt.Sprintf("redirects=%d", len(failedStep.Redirects)))
+			}
 			if len(extras) > 0 {
 				reqLine += " (" + strings.Join(extras, ", ") + ")"
 			}
 			fmt.Fprintf(&b, "Request: %s\n", reqLine)
+			if detailMode != JUnitHTTPDetailNone {
+				writeJUnitRequestPayloadDetails(&b, failedStep.Request, "")
+			}
 		}
 		if failedStep.Response != nil {
 			resp := failedStep.Response
@@ -465,9 +545,14 @@ func buildJUnitFailureBody(c CaseReport) string {
 				fmt.Fprintf(&b, ", dns=%dms connect=%dms tls=%dms ttfb=%dms", sd.DNS, sd.Connect, sd.TLS, sd.TTFB)
 			}
 			b.WriteString(")\n")
+			if detailMode == JUnitHTTPDetailAll {
+				writeJUnitResponseHeaders(&b, resp.Headers, "")
+			}
 		}
+		hasStepDiag := false
 		for _, a := range failedStep.Assertions {
 			if !a.Passed {
+				hasStepDiag = true
 				fmt.Fprintf(&b, "Failed Assertion: field=%s kind=%s expected=%s actual=%s",
 					a.Field, a.Kind, formatJUnitValue(a.Expected), formatJUnitValue(a.Actual))
 				if a.Description != "" {
@@ -481,10 +566,14 @@ func buildJUnitFailureBody(c CaseReport) string {
 		}
 		for _, ex := range failedStep.Extractions {
 			if ex.Error != "" {
+				hasStepDiag = true
 				fmt.Fprintf(&b, "Failed Extraction: %s (%s) -> %s\n", ex.Name, ex.Expr, ex.Error)
 			}
 		}
 		if sc := failedStep.AIScorecard; sc != nil {
+			if !strings.EqualFold(strings.TrimSpace(sc.Decision), "pass") {
+				hasStepDiag = true
+			}
 			fmt.Fprintf(&b, "AI Judge: decision=%s score=%d/%d", sc.Decision, sc.TotalScore, sc.PassThreshold)
 			if len(sc.VetoTriggered) > 0 {
 				fmt.Fprintf(&b, " veto=[%s]", strings.Join(sc.VetoTriggered, ","))
@@ -497,23 +586,119 @@ func buildJUnitFailureBody(c CaseReport) string {
 			}
 			b.WriteByte('\n')
 		}
-		if failedStep.Response != nil && strings.TrimSpace(failedStep.Response.Body) != "" {
-			preview := truncateUTF8Bytes(strings.TrimSpace(failedStep.Response.Body), junitRespPreviewMaxBytes)
-			fmt.Fprintf(&b, "Response Body Preview:\n%s\n", preview)
+		if strings.TrimSpace(failedStep.Error) != "" && ((!hasStepDiag && totalFailed > 1) || (hasStepDiag && hasDistinctSupplementaryStepError(failedStep))) {
+			fmt.Fprintf(&b, "Step Error: %s\n", singleLineSpace(failedStep.Error))
+		}
+		if detailMode != JUnitHTTPDetailNone && failedStep.Response != nil {
+			if preview := formatJUnitResponseBodyPreview(failedStep.Response); preview != "" {
+				fmt.Fprintf(&b, "Response Body Preview:\n%s\n", preview)
+			}
 		}
 	}
 	if strings.TrimSpace(c.Error) != "" {
 		fmt.Fprintf(&b, "Error:\n%s", strings.TrimSpace(c.Error))
 	}
-	return sanitizeXMLText(b.String())
+	return sanitizeXMLText(truncateUTF8Bytes(b.String(), junitFailureBodyMaxBytes))
 }
 
-func buildJUnitSystemOut(c CaseReport) string {
+func writeJUnitRequestPayloadDetails(b *strings.Builder, req *RequestRecord, indent string) {
+	if req == nil {
+		return
+	}
+	if len(req.Headers) > 0 {
+		keys := make([]string, 0, len(req.Headers))
+		for k := range req.Headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(b, "%sRequest Headers:\n", indent)
+		for _, k := range keys {
+			v := truncateSingleLineUTF8Bytes(sanitizeXMLSingleLine(req.Headers[k]), junitHeaderValueMaxBytes)
+			fmt.Fprintf(b, "%s  %s: %s\n", indent, sanitizeXMLSingleLine(k), v)
+		}
+	}
+	// 1. Prefer sanitized structured MultipartFields whenever present so raw
+	//    multipart payloads or uploaded file bytes can never leak into JUnit XML.
+	if len(req.MultipartFields) > 0 {
+		fmt.Fprintf(b, "%sRequest Multipart Fields:\n", indent)
+		for _, mf := range req.MultipartFields {
+			fieldName := sanitizeXMLSingleLine(mf.Name)
+			if mf.IsFile {
+				fname := safeReportUploadFileName(mf.FileName, mf.FilePath)
+				if ct := strings.TrimSpace(mf.ContentType); ct != "" {
+					fmt.Fprintf(b, "%s  %s = @%s (%s)\n", indent, fieldName, sanitizeXMLSingleLine(fname), sanitizeXMLSingleLine(ct))
+				} else {
+					fmt.Fprintf(b, "%s  %s = @%s\n", indent, fieldName, sanitizeXMLSingleLine(fname))
+				}
+				continue
+			}
+			val := truncateSingleLineUTF8Bytes(sanitizeXMLSingleLine(mf.Value), junitMultipartValMaxBytes)
+			fmt.Fprintf(b, "%s  %s = %s\n", indent, fieldName, val)
+		}
+		return
+	}
+	ct := headerValueCI(req.Headers, "Content-Type")
+	trimmedBody := strings.TrimSpace(req.Body)
+	if isMultipartContentType(ct) || looksLikeRawMultipartBody(trimmedBody) || isFoxMultipartSummary(trimmedBody) {
+		if isFoxMultipartSummary(trimmedBody) && strings.HasPrefix(trimmedBody, "[multipart/") {
+			preview := truncateUTF8Bytes(sanitizeFoxMultipartSummaryPaths(trimmedBody), junitReqPreviewMaxBytes)
+			writeIndentedMultilineBlock(b, indent, "Request Body Preview:", preview)
+			return
+		}
+		sizeBytes := req.BodyBytes
+		if sizeBytes <= 0 {
+			sizeBytes = len(req.Body)
+		}
+		placeholder := fmt.Sprintf("[%s; raw payload omitted, size=%d bytes]", extractSafeMultipartMediaType(ct), sizeBytes)
+		writeIndentedMultilineBlock(b, indent, "Request Body Preview:", placeholder)
+		return
+	}
+	if trimmedBody != "" {
+		preview := truncateUTF8Bytes(trimmedBody, junitReqPreviewMaxBytes)
+		writeIndentedMultilineBlock(b, indent, "Request Body Preview:", preview)
+	}
+}
+
+func writeJUnitResponseHeaders(b *strings.Builder, headers http.Header, indent string) {
+	if len(headers) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	fmt.Fprintf(b, "%sResponse Headers:\n", indent)
+	for _, k := range keys {
+		vals := headers[k]
+		joined := strings.Join(vals, ", ")
+		v := truncateSingleLineUTF8Bytes(sanitizeXMLSingleLine(joined), junitHeaderValueMaxBytes)
+		fmt.Fprintf(b, "%s  %s: %s\n", indent, sanitizeXMLSingleLine(k), v)
+	}
+}
+
+func writeIndentedMultilineBlock(b *strings.Builder, indent, title, body string) {
+	fmt.Fprintf(b, "%s%s\n", indent, title)
+	if indent == "" {
+		b.WriteString(body)
+		b.WriteByte('\n')
+		return
+	}
+	for _, line := range strings.Split(body, "\n") {
+		fmt.Fprintf(b, "%s  %s\n", indent, line)
+	}
+}
+
+func buildJUnitSystemOut(c CaseReport, detailMode JUnitHTTPDetailMode) string {
 	if len(c.Steps) == 0 && len(c.Exports) == 0 {
 		return ""
 	}
+	maxBytes := junitSystemOutMaxBytes
+	if detailMode == JUnitHTTPDetailAll {
+		maxBytes = junitSystemOutAllMaxBytes
+	}
 	var b strings.Builder
-	writeJUnitStepsTimeline(&b, c.Steps, "")
+	writeJUnitStepsTimeline(&b, c.Steps, "", detailMode, maxBytes)
 	if len(c.Exports) > 0 {
 		keys := make([]string, 0, len(c.Exports))
 		for k := range c.Exports {
@@ -526,12 +711,12 @@ func buildJUnitSystemOut(c CaseReport) string {
 		}
 	}
 	out := strings.TrimRight(b.String(), "\n")
-	return sanitizeXMLText(truncateUTF8Bytes(out, junitSystemOutMaxBytes))
+	return sanitizeXMLText(truncateUTF8Bytes(out, maxBytes))
 }
 
-func writeJUnitStepsTimeline(b *strings.Builder, steps []StepReport, indent string) {
+func writeJUnitStepsTimeline(b *strings.Builder, steps []StepReport, indent string, detailMode JUnitHTTPDetailMode, maxBytes int) {
 	for i, st := range steps {
-		if b.Len() > junitSystemOutMaxBytes+64 {
+		if b.Len() > maxBytes+64 {
 			return
 		}
 		stepTitle := nonEmptyOr(strings.TrimSpace(st.Name), nonEmptyOr(st.StepID, fmt.Sprintf("step-%d", i+1)))
@@ -561,6 +746,17 @@ func writeJUnitStepsTimeline(b *strings.Builder, steps []StepReport, indent stri
 		childIndent := indent + "    "
 		if st.State == "skipped" && st.SkipReason != "" {
 			fmt.Fprintf(b, "%sskip: %s\n", childIndent, singleLineSpace(st.SkipReason))
+		}
+		if detailMode == JUnitHTTPDetailAll {
+			if st.Request != nil {
+				writeJUnitRequestPayloadDetails(b, st.Request, childIndent)
+			}
+			if st.Response != nil {
+				writeJUnitResponseHeaders(b, st.Response.Headers, childIndent)
+				if preview := formatJUnitResponseBodyPreview(st.Response); preview != "" {
+					writeIndentedMultilineBlock(b, childIndent, "Response Body Preview:", preview)
+				}
+			}
 		}
 		for _, a := range st.Assertions {
 			if a.Passed {
@@ -607,11 +803,11 @@ func writeJUnitStepsTimeline(b *strings.Builder, steps []StepReport, indent stri
 			}
 			b.WriteByte('\n')
 		}
-		if st.Error != "" && len(st.Assertions) == 0 {
+		if strings.TrimSpace(st.Error) != "" && (!stepHasFailedAssertionOrExtraction(&st) || hasDistinctSupplementaryStepError(&st)) {
 			fmt.Fprintf(b, "%serror: %s\n", childIndent, singleLineSpace(st.Error))
 		}
 		if st.SubCase != nil && len(st.SubCase.Steps) > 0 {
-			writeJUnitStepsTimeline(b, st.SubCase.Steps, childIndent)
+			writeJUnitStepsTimeline(b, st.SubCase.Steps, childIndent, detailMode, maxBytes)
 		}
 	}
 }
@@ -649,6 +845,62 @@ func collectJUnitStepWarnings(b *strings.Builder, steps []StepReport, prefix str
 			collectJUnitStepWarnings(b, st.SubCase.Steps, stepLabel)
 		}
 	}
+}
+
+func stepHasFailedAssertionOrExtraction(st *StepReport) bool {
+	if st == nil {
+		return false
+	}
+	for _, a := range st.Assertions {
+		if !a.Passed {
+			return true
+		}
+	}
+	for _, ex := range st.Extractions {
+		if strings.TrimSpace(ex.Error) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDistinctSupplementaryStepError(st *StepReport) bool {
+	if st == nil {
+		return false
+	}
+	errText := strings.TrimSpace(st.Error)
+	if errText == "" {
+		return false
+	}
+	if strings.Contains(errText, "\n") {
+		return true
+	}
+	low := strings.ToLower(errText)
+	return strings.Contains(low, "filesink") || strings.Contains(low, "teardown") || strings.Contains(low, "setup")
+}
+
+func formatJUnitResponseBodyPreview(resp *ResponseRecord) string {
+	if resp == nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(resp.Body)
+	if trimmed == "" {
+		return ""
+	}
+	respCT := ""
+	if resp.Headers != nil {
+		respCT = resp.Headers.Get("Content-Type")
+	}
+	if (isMultipartContentType(respCT) || looksLikeRawMultipartBody(trimmed) || (isFoxMultipartSummary(trimmed) && !strings.HasPrefix(trimmed, "[multipart/"))) &&
+		!(isFoxMultipartSummary(trimmed) && strings.HasPrefix(trimmed, "[multipart/")) &&
+		!isExactFoxRedactedBodyPlaceholder(trimmed) {
+		sizeBytes := resp.Size
+		if sizeBytes <= 0 {
+			sizeBytes = len(resp.Body)
+		}
+		return fmt.Sprintf("[%s; raw payload omitted, size=%d bytes]", extractSafeMultipartMediaType(respCT), sizeBytes)
+	}
+	return truncateUTF8Bytes(trimmed, junitRespPreviewMaxBytes)
 }
 
 func formatJUnitValue(v any) string {
@@ -729,15 +981,38 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes-3]) + "..."
 }
 
+func truncateSingleLineUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "...[truncated]"
+	if maxBytes <= len(suffix) {
+		limit := maxBytes
+		for limit > 0 && !utf8.RuneStart(s[limit]) {
+			limit--
+		}
+		return s[:limit]
+	}
+	limit := maxBytes - len(suffix)
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + suffix
+}
+
 func truncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
 	const suffix = "\n...[truncated]"
-	limit := maxBytes - len(suffix)
-	if limit <= 0 {
-		limit = maxBytes
+	if maxBytes <= len(suffix) {
+		limit := maxBytes
+		for limit > 0 && !utf8.RuneStart(s[limit]) {
+			limit--
+		}
+		return s[:limit]
 	}
+	limit := maxBytes - len(suffix)
 	for limit > 0 && !utf8.RuneStart(s[limit]) {
 		limit--
 	}

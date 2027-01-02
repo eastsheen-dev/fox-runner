@@ -56,7 +56,11 @@ Each run writes a correlated artifact set under `--report-dir` (default `reports
 - `<base>.html`: Standalone interactive collection report (supports `bash` / `pwsh` cURL copy).
 - `<base>.fox-report.json`: Complete structured `RunReport` JSON (`complete`, `incompleteReason`, `redactMode`, per-case `state` / `errorKind`).
 - `<base>.safe-report.json`: Schema-conformant `fox.safe-report/v1` JSON for platform ingestion.
-- `<base>.junit.xml`: Standard JUnit XML (`errors` / `skipped` counts, `<properties>` case metadata, `<system-out>` step/HTTP/assertion timeline, concise ≤120-char failure `message`, and structured failure diagnostic body).
+- `<base>.junit.xml`: Standard JUnit XML (`errors` / `skipped` counts, `<properties>` case metadata, `<system-out>` step/HTTP/assertion timeline, concise ≤120-char failure `message`, and structured failure diagnostic body). Control embedded HTTP payload detail with `--junit-http-detail` (or `FOX_JUNIT_HTTP_DETAIL`):
+  - `failure` (default): embeds request headers, structured multipart fields or request body preview, and response body preview (2 KB cap) inside `<failure>` / `<error>` for all failed steps while keeping passed steps compact;
+  - `all`: embeds request/response headers and body previews for every step in `<system-out>` as well as `<failure>` / `<error>`;
+  - `none`: omits all request/response header and body previews, keeping only method/URL/status summary lines.
+  - **Scope vs. Redaction**: `--junit-http-detail` only controls HTTP header and body preview verbosity (`none` still retains request URLs, assertion `Expected`/`Actual`/`Message`, extracted/exported variables, and error diagnostics). Sensitive-data masking is controlled separately by `--redact` (or `FOX_REDACT`); always pair shared CI / Jenkins pipelines with `--redact mask` or `--redact strict`.
 - `<base>.journal.ndjson`: Incremental per-case checkpoint journal (`fsync` per case). Even if a CI runner is killed mid-batch, any partial journal can be rendered directly into HTML or JUnit XML:
   ```sh
   ./.fox-work/fox report render --in reports/<YYYY-MM-DD>/<base>/<base>.journal.ndjson
