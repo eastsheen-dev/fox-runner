@@ -221,6 +221,9 @@ func (r *RunReport) MarshalSafeReportV1(opts SafeReportOptions) ([]byte, error) 
 	overallState := "passed"
 	if !complete {
 		reasonStr := nonEmptyOr(r.IncompleteReason, "cancelled")
+		if redactActive && safeRed != nil && !safeRed.IsOff() && reasonStr != "cancelled" && reasonStr != "timeout" {
+			reasonStr = scrubIncompleteReasonWithCases(safeRed, reasonStr, r.Cases)
+		}
 		incompleteReason = reasonStr
 		if reasonStr == "timeout" {
 			overallState = "timed_out"
@@ -445,6 +448,7 @@ func buildSafeInterface(idx int, c CaseReport, reqCounter *int, redactActive boo
 		declaredType string
 		defined      bool
 		value        any
+		sensitive    bool
 	}
 	var extractedOutputs []extractedCandidate
 	extractedByName := make(map[string]extractedCandidate)
@@ -534,6 +538,7 @@ func buildSafeInterface(idx int, c CaseReport, reqCounter *int, redactActive boo
 					declaredType: safeDeclaredType(ex.Type),
 					defined:      ex.Error == "",
 					value:        ex.Value,
+					sensitive:    sens,
 				}
 				// Only direct top-level step extractions (prefix == "") participate in
 				// fallback declaredOutputs when Config.ExportVars is not declared,
@@ -603,6 +608,18 @@ func buildSafeInterface(idx int, c CaseReport, reqCounter *int, redactActive boo
 	appendDeclared := func(rawName string, val any, declType string, defined bool) {
 		safeName := sanitizeSafeID(rawName, "var")
 		sens := isSensitiveOutputName(rawName, red)
+		if !sens {
+			if cand, ok := topExtractedByName[rawName]; ok && cand.sensitive {
+				sens = true
+			} else if cand, ok := extractedByName[rawName]; ok && cand.sensitive {
+				sens = true
+			}
+		}
+		if !sens {
+			if s, ok := val.(string); ok && isAlreadyMaskedLiteral(strings.TrimSpace(s)) {
+				sens = true
+			}
+		}
 		committed := ifState == "passed" && defined
 		normDeclType := safeDeclaredType(declType)
 		if sens && redactActive {

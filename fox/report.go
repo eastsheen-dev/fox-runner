@@ -54,6 +54,9 @@ type CaseReport struct {
 	AbortedRun      bool           `json:"abortedRun,omitempty"`
 	Error           string         `json:"error,omitempty"`
 	ErrorKind       ErrKind        `json:"errorKind,omitempty"`
+
+	redactedInProcessMode RedactMode
+	redactedInProcessPII  bool
 }
 
 // AttemptRecord captures one transport attempt when retries occur.
@@ -104,38 +107,40 @@ type AIScorecardSummary struct {
 // polling iterations executed inside RequestStep.Loop so safe-report/v1 reflects
 // the true physical submission count without duplicating multi-megabyte bodies.
 type LoopExchangeRecord struct {
-	Iteration int             `json:"iteration"`
-	Attempts  []AttemptRecord `json:"attempts,omitempty"`
-	Redirects []RedirectHop   `json:"redirects,omitempty"`
-	Request   *RequestRecord  `json:"request,omitempty"`
-	Response  *ResponseRecord `json:"response,omitempty"`
+	Iteration                int             `json:"iteration"`
+	Attempts                 []AttemptRecord `json:"attempts,omitempty"`
+	Redirects                []RedirectHop   `json:"redirects,omitempty"`
+	Request                  *RequestRecord  `json:"request,omitempty"`
+	Response                 *ResponseRecord `json:"response,omitempty"`
+	requestHarvestIncomplete bool
 }
 
 // StepReport captures one step execution (HTTP request or nested CallRefCase).
 type StepReport struct {
-	StepID         string               `json:"stepId"`
-	Name           string               `json:"name"`
-	Type           StepType             `json:"type"`
-	State          string               `json:"state"`
-	SkipReason     string               `json:"skipReason,omitempty"`
-	StartedAtMs    int64                `json:"startedAtMs"`
-	EndedAtMs      int64                `json:"endedAtMs"`
-	DurationMs     int64                `json:"durationMs"`
-	LoopIterations int                  `json:"loopIterations,omitempty"`
-	LoopExchanges  []LoopExchangeRecord `json:"loopExchanges,omitempty"`
-	AIJudge        bool                 `json:"aiJudge,omitempty"`
-	AIScorecard    *AIScorecardSummary  `json:"aiScorecard,omitempty"`
-	omitted        bool
-	Attempts       []AttemptRecord    `json:"attempts,omitempty"`
-	Redirects      []RedirectHop      `json:"redirects,omitempty"`
-	Warnings       []string           `json:"warnings,omitempty"`
-	Request        *RequestRecord     `json:"request,omitempty"`
-	Response       *ResponseRecord    `json:"response,omitempty"`
-	Extractions    []ExtractionRecord `json:"extractions,omitempty"`
-	Assertions     []AssertionRecord  `json:"assertions,omitempty"`
-	SubCase        *CaseReport        `json:"subCase,omitempty"`
-	Error          string             `json:"error,omitempty"`
-	ErrorKind      ErrKind            `json:"errorKind,omitempty"`
+	StepID                   string               `json:"stepId"`
+	Name                     string               `json:"name"`
+	Type                     StepType             `json:"type"`
+	State                    string               `json:"state"`
+	SkipReason               string               `json:"skipReason,omitempty"`
+	StartedAtMs              int64                `json:"startedAtMs"`
+	EndedAtMs                int64                `json:"endedAtMs"`
+	DurationMs               int64                `json:"durationMs"`
+	LoopIterations           int                  `json:"loopIterations,omitempty"`
+	LoopExchanges            []LoopExchangeRecord `json:"loopExchanges,omitempty"`
+	AIJudge                  bool                 `json:"aiJudge,omitempty"`
+	AIScorecard              *AIScorecardSummary  `json:"aiScorecard,omitempty"`
+	omitted                  bool
+	requestHarvestIncomplete bool
+	Attempts                 []AttemptRecord    `json:"attempts,omitempty"`
+	Redirects                []RedirectHop      `json:"redirects,omitempty"`
+	Warnings                 []string           `json:"warnings,omitempty"`
+	Request                  *RequestRecord     `json:"request,omitempty"`
+	Response                 *ResponseRecord    `json:"response,omitempty"`
+	Extractions              []ExtractionRecord `json:"extractions,omitempty"`
+	Assertions               []AssertionRecord  `json:"assertions,omitempty"`
+	SubCase                  *CaseReport        `json:"subCase,omitempty"`
+	Error                    string             `json:"error,omitempty"`
+	ErrorKind                ErrKind            `json:"errorKind,omitempty"`
 }
 
 // RequestRecord stores the actual HTTP request sent.
@@ -331,12 +336,39 @@ type AssertionRecord struct {
 }
 
 // MarshalJSONBytes encodes the RunReport as indented JSON without HTML escaping.
+// When an imported or deserialized RunReport declares RedactMode != "off" or
+// RedactPII without proven in-process redaction, MarshalJSONBytes enforces an
+// independent output-time redaction pass on a cloned copy before marshaling.
 func (r *RunReport) MarshalJSONBytes() ([]byte, error) {
+	target := r
+	if r != nil && ((r.RedactMode != "" && r.RedactMode != string(RedactOff)) || r.RedactPII) {
+		probeMode := RedactMode(r.RedactMode)
+		if probeMode == "" || probeMode == RedactOff {
+			probeMode = RedactMask
+		}
+		probeRed := NewRedactor(probeMode, r.RedactPII)
+		needVerify := r.IncompleteReason != ""
+		if !needVerify {
+			for i := range r.Cases {
+				if caseNeedsRedaction(&r.Cases[i], probeRed) {
+					needVerify = true
+					break
+				}
+			}
+		}
+		if needVerify {
+			redacted, err := r.prepareRedactedForJUnit(probeRed)
+			if err != nil {
+				return nil, err
+			}
+			target = redacted
+		}
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(r); err != nil {
+	if err := enc.Encode(target); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

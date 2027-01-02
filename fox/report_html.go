@@ -59,15 +59,16 @@ func (r *RunReport) MarshalHTMLWithOptions(opts SafeReportOptions) ([]byte, erro
 				break
 			}
 		}
-		if needAny {
+		if needAny || r.IncompleteReason != "" {
 			cloned := *r
+			cloned.IncompleteReason = scrubIncompleteReasonWithCases(htmlRed, r.IncompleteReason, r.Cases)
 			if redactModeRank(runMode) < redactModeRank(htmlRed.Mode()) {
 				cloned.RedactMode = string(htmlRed.Mode())
 			}
 			if htmlRed.PII() {
 				cloned.RedactPII = true
 			}
-			if len(r.Cases) > 0 {
+			if needAny && len(r.Cases) > 0 {
 				rawCases, cErr := json.Marshal(r.Cases)
 				if cErr != nil {
 					return nil, fmt.Errorf("clone report cases for html redaction: %w", cErr)

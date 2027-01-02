@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -40,6 +41,7 @@ type Subcommand struct {
 
 type config struct {
 	suite          *fox.Suite
+	httpClient     *http.Client
 	subOrder       []string
 	subcmds        map[string]Subcommand
 	configErr      error
@@ -63,6 +65,14 @@ type Option func(*config)
 func WithSuite(s *fox.Suite) Option {
 	return func(c *config) {
 		c.suite = s
+	}
+}
+
+// WithHTTPClient injects a custom *http.Client into `fox run` (primarily for
+// socket-free in-memory transport tests in restricted CI/sandbox environments).
+func WithHTTPClient(client *http.Client) Option {
+	return func(c *config) {
+		c.httpClient = client
 	}
 }
 
@@ -104,6 +114,57 @@ func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
 func (s *stringSliceFlag) Set(v string) error {
 	*s = append(*s, v)
 	return nil
+}
+
+type junitHTTPDetailFlag struct {
+	envRaw string
+	set    bool
+	raw    string
+	mode   fox.JUnitHTTPDetailMode
+}
+
+func newJUnitHTTPDetailFlag() junitHTTPDetailFlag {
+	return junitHTTPDetailFlag{envRaw: strings.TrimSpace(os.Getenv("FOX_JUNIT_HTTP_DETAIL"))}
+}
+
+func (f *junitHTTPDetailFlag) String() string {
+	if f.set {
+		return f.raw
+	}
+	return f.envRaw
+}
+
+func (f *junitHTTPDetailFlag) Set(v string) error {
+	if f.set {
+		return fmt.Errorf("duplicate --junit-http-detail flag is not allowed")
+	}
+	trimmed := strings.TrimSpace(v)
+	var parsed fox.JUnitHTTPDetailMode
+	if trimmed != "" {
+		var err error
+		parsed, err = fox.ParseJUnitHTTPDetailMode(trimmed)
+		if err != nil {
+			return err
+		}
+	}
+	f.set = true
+	f.raw = v
+	f.mode = parsed
+	return nil
+}
+
+func (f *junitHTTPDetailFlag) resolve() (fox.JUnitHTTPDetailMode, bool, error) {
+	if f.set {
+		return f.mode, true, nil
+	}
+	if f.envRaw == "" {
+		return "", false, nil
+	}
+	parsed, err := fox.ParseJUnitHTTPDetailMode(f.envRaw)
+	if err != nil {
+		return "", false, err
+	}
+	return parsed, false, nil
 }
 
 // Main runs the fox CLI against os.Args[1:], os.Stdout, and os.Stderr.
@@ -150,7 +211,7 @@ func Run(args []string, stdout, stderr io.Writer, opts ...Option) int {
 	case "list":
 		return runList(args[1:], stdout, stderr, suite)
 	case "run":
-		return runBatch(args[1:], stdout, stderr, suite, cfg.onSecondSignal)
+		return runBatch(args[1:], stdout, stderr, suite, cfg.httpClient, cfg.onSecondSignal)
 	case "catalog":
 		return runCatalog(args[1:], stdout, stderr)
 	case "report":
@@ -236,7 +297,7 @@ func runList(args []string, stdout, stderr io.Writer, suite *fox.Suite) int {
 	return 0
 }
 
-func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, onSecondSignal func(int)) int {
+func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, httpClient *http.Client, onSecondSignal func(int)) int {
 	defaultReportDir := strings.TrimSpace(os.Getenv("FOX_REPORT_DIR"))
 	if defaultReportDir == "" {
 		defaultReportDir = fox.DefaultReportDir
@@ -259,6 +320,8 @@ func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, onSecon
 	htmlOut := fs.String("html-out", strings.TrimSpace(os.Getenv("FOX_HTML_OUT")), "exact output file path for offline HTML report")
 	junitSuite := fs.String("junit-suite", strings.TrimSpace(os.Getenv("FOX_JUNIT_SUITE")), "optional JUnit <testsuite> name override")
 	junitClassName := fs.String("junit-classname", strings.TrimSpace(os.Getenv("FOX_JUNIT_CLASSNAME")), "optional JUnit <testcase> classname override")
+	junitHTTPDetail := newJUnitHTTPDetailFlag()
+	fs.Var(&junitHTTPDetail, "junit-http-detail", "HTTP request/response detail in JUnit XML: failure (default, failed step request/response preview), all (every step), or none")
 	stopOnFail := fs.Bool("stop-on-fail", false, "stop batch run on first failed case")
 	runID := fs.String("run-id", "", "explicit runId (for platform / CI correlation)")
 	collectionID := fs.String("collection-id", "", "collectionId in fox.safe-report/v1")
@@ -347,6 +410,11 @@ func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, onSecon
 		fmt.Fprintf(stderr, "%v\n", fmtErr)
 		return 2
 	}
+	junitDetailMode, junitDetailFlagVisited, junitDetailErr := junitHTTPDetail.resolve()
+	if junitDetailErr != nil {
+		fmt.Fprintf(stderr, "%v\n", junitDetailErr)
+		return 2
+	}
 	cfgReportFormats := parsedFormats
 	if len(parsedFormats) == 0 {
 		cfgReportFormats = []fox.ReportFormat{fox.ReportFormatNone}
@@ -381,10 +449,17 @@ func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, onSecon
 		WithJUnitReportOut(*junitOut).
 		WithHTMLReportOut(*htmlOut).
 		WithJUnitReportOptions(fox.JUnitReportOptions{
-			SuiteName: *junitSuite,
-			ClassName: *junitClassName,
+			SuiteName:  *junitSuite,
+			ClassName:  *junitClassName,
+			HTTPDetail: junitDetailMode,
 		}).
 		WithSuppressReportHint(true)
+	if junitDetailFlagVisited && junitDetailMode == "" {
+		runner = runner.WithJUnitHTTPDetail("")
+	}
+	if httpClient != nil {
+		runner = runner.WithHTTPClient(httpClient)
+	}
 
 	rep, runErr := runner.RunPlatformContext(execCtx, fox.PlatformRunConfig{
 		RunID:                *runID,
@@ -406,6 +481,7 @@ func runBatch(args []string, stdout, stderr io.Writer, suite *fox.Suite, onSecon
 		HTMLReportOut:        *htmlOut,
 		JUnitSuiteName:       *junitSuite,
 		JUnitClassName:       *junitClassName,
+		JUnitHTTPDetail:      junitDetailMode,
 		CallbackURL:          *callbackURL,
 		CallbackToken:        *callbackToken,
 		CallbackTokenFile:    *callbackTokenFile,
@@ -564,6 +640,8 @@ func runReport(args []string, stdout, stderr io.Writer) int {
 	redactSpec := fs.String("redact", os.Getenv("FOX_REDACT"), "optional redaction floor when rendering: off, mask, strict, mask,pii, strict,pii")
 	junitSuite := fs.String("junit-suite", strings.TrimSpace(os.Getenv("FOX_JUNIT_SUITE")), "optional JUnit <testsuite> name override")
 	junitClassName := fs.String("junit-classname", strings.TrimSpace(os.Getenv("FOX_JUNIT_CLASSNAME")), "optional JUnit <testcase> classname override")
+	junitHTTPDetail := newJUnitHTTPDetailFlag()
+	fs.Var(&junitHTTPDetail, "junit-http-detail", "HTTP request/response detail in JUnit XML: failure (default), all, or none")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -574,6 +652,11 @@ func runReport(args []string, stdout, stderr io.Writer) int {
 	redMode, redPII, err := fox.ParseRedactSpec(*redactSpec)
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
+		return 2
+	}
+	junitDetailMode, _, junitDetailErr := junitHTTPDetail.resolve()
+	if junitDetailErr != nil {
+		fmt.Fprintf(stderr, "%v\n", junitDetailErr)
 		return 2
 	}
 	var targetFmt fox.ReportFormat
@@ -617,9 +700,10 @@ func runReport(args []string, stdout, stderr io.Writer) int {
 			target = rep.ArtifactPath(fox.DefaultReportDir, ".junit.xml")
 		}
 		if err := rep.WriteJUnitXMLWithOptions(target, fox.JUnitReportOptions{
-			SuiteName: *junitSuite,
-			ClassName: *junitClassName,
-			Redactor:  red,
+			SuiteName:  *junitSuite,
+			ClassName:  *junitClassName,
+			Redactor:   red,
+			HTTPDetail: junitDetailMode,
 		}); err != nil {
 			fmt.Fprintf(stderr, "write junit report %q: %v\n", target, err)
 			return 4

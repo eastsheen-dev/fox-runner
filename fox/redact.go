@@ -6,12 +6,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,9 +77,11 @@ var (
 
 	sensitiveExactWords = map[string]bool{
 		"password":      true,
+		"passwords":     true,
 		"passwd":        true,
 		"pwd":           true,
 		"secret":        true,
+		"secrets":       true,
 		"token":         true,
 		"cookie":        true,
 		"cookies":       true,
@@ -83,19 +90,39 @@ var (
 		"credential":    true,
 		"credentials":   true,
 		"vcode":         true,
+		"vcodes":        true,
 		"otp":           true,
 		"pin":           true,
 		"jwt":           true,
 		"sessionid":     true,
 		"signature":     true,
+		"signatures":    true,
 		"sign":          true,
 		"apikey":        true,
+		"apikeys":       true,
 		"accesskey":     true,
+		"accesskeys":    true,
 		"secretkey":     true,
+		"secretkeys":    true,
 		"privatekey":    true,
+		"privatekeys":   true,
 		"clientsecret":  true,
+		"clientsecrets": true,
 		"csrf":          true,
 		"xsrf":          true,
+	}
+
+	llmTokenCountPrefixes = map[string]bool{
+		"prompt":     true,
+		"completion": true,
+		"total":      true,
+		"input":      true,
+		"output":     true,
+		"max":        true,
+		"min":        true,
+		"num":        true,
+		"cached":     true,
+		"reasoning":  true,
 	}
 )
 
@@ -147,16 +174,19 @@ func isBuiltInSensitiveKey(key string) bool {
 		if sensitiveExactWords[tok] {
 			return true
 		}
+		if tok == "tokens" && (i == 0 || !llmTokenCountPrefixes[tokens[i-1]]) {
+			return true
+		}
 		if i+1 < len(tokens) {
 			next := tokens[i+1]
 			switch {
-			case tok == "set" && next == "cookie":
+			case tok == "set" && (next == "cookie" || next == "cookies"):
 				return true
-			case (tok == "api" || tok == "subscription" || tok == "access" || tok == "private" || tok == "secret" || tok == "session") && next == "key":
+			case (tok == "api" || tok == "subscription" || tok == "access" || tok == "private" || tok == "secret" || tok == "session") && (next == "key" || next == "keys"):
 				return true
-			case tok == "client" && next == "secret":
+			case tok == "client" && (next == "secret" || next == "secrets"):
 				return true
-			case (tok == "verify" || tok == "sms") && next == "code":
+			case (tok == "verify" || tok == "sms") && (next == "code" || next == "codes"):
 				return true
 			}
 		}
@@ -166,14 +196,18 @@ func isBuiltInSensitiveKey(key string) bool {
 
 // Redactor sanitizes sensitive values across HTTP records, variables, logs, and reports.
 type Redactor struct {
-	mode        RedactMode
-	pii         bool
-	mu          sync.RWMutex
-	extraKeys   map[string]bool
-	aliasValues map[string]string
-	rowAliases  *strings.Replacer
-	secrets     map[string]bool
-	credentials map[string]bool
+	mode                RedactMode
+	pii                 bool
+	mu                  sync.RWMutex
+	extraKeys           map[string]bool
+	aliasValues         map[string]string
+	rowAliases          *strings.Replacer
+	secrets             map[string]bool
+	credentials         map[string]bool
+	mapKeySecrets       map[string]bool
+	mapKeyReplacer      *strings.Replacer
+	mapKeyReplacerDirty bool
+	harvestIncomplete   bool
 }
 
 // NewRedactor creates a Redactor with the requested mode, PII flag, and optional extra key names.
@@ -182,11 +216,12 @@ func NewRedactor(mode RedactMode, pii bool, extraKeys ...string) *Redactor {
 		mode = RedactOff
 	}
 	r := &Redactor{
-		mode:        mode,
-		pii:         pii,
-		extraKeys:   make(map[string]bool, len(extraKeys)),
-		secrets:     make(map[string]bool),
-		credentials: make(map[string]bool),
+		mode:          mode,
+		pii:           pii,
+		extraKeys:     make(map[string]bool, len(extraKeys)),
+		secrets:       make(map[string]bool),
+		credentials:   make(map[string]bool),
+		mapKeySecrets: make(map[string]bool),
 	}
 	for _, k := range extraKeys {
 		k = strings.ToLower(strings.TrimSpace(k))
@@ -249,9 +284,36 @@ func (r *Redactor) CloneWith(modeOverride RedactMode, piiOverride *bool, extraKe
 		for c := range r.credentials {
 			child.credentials[c] = true
 		}
+		for mk := range r.mapKeySecrets {
+			if child.mapKeySecrets == nil {
+				child.mapKeySecrets = make(map[string]bool, len(r.mapKeySecrets))
+			}
+			child.mapKeySecrets[mk] = true
+			child.mapKeyReplacerDirty = true
+		}
+		child.harvestIncomplete = r.harvestIncomplete
 		r.mu.RUnlock()
 	}
 	return child
+}
+
+func (r *Redactor) markHarvestIncomplete() {
+	if r == nil || r.IsOff() {
+		return
+	}
+	r.mu.Lock()
+	r.harvestIncomplete = true
+	r.mu.Unlock()
+}
+
+func (r *Redactor) isHarvestIncomplete() bool {
+	if r == nil || r.IsOff() {
+		return false
+	}
+	r.mu.RLock()
+	v := r.harvestIncomplete
+	r.mu.RUnlock()
+	return v
 }
 
 // AddSensitiveKeys registers case-level sensitive variable/field names.
@@ -298,12 +360,210 @@ func (r *Redactor) TrackSecret(val string) {
 		return
 	}
 	val = strings.TrimSpace(val)
+	if val == "" {
+		return
+	}
+	r.TrackMapKeySecret(val)
 	if len(val) < 12 || isPureDigits(val) {
 		return
 	}
 	r.mu.Lock()
 	r.secrets[val] = true
 	r.mu.Unlock()
+}
+
+// isAlreadyMaskedLiteral guards against harvesting an already-redacted
+// Fox-generated placeholder string during offline re-redaction passes, while
+// never misclassifying real credentials that happen to contain asterisks
+// (such as "ki****wi" or "******").
+func isAlreadyMaskedLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	if alreadyStrictRe.MatchString(s) {
+		return true
+	}
+	switch s {
+	case "[REDACTED]", "[<redacted>]", "[<redacted-key>]", "[<redacted-path>]", "[<dict-key>]":
+		return true
+	}
+	if spans := findMaskTagSpans(s); len(spans) == 1 && spans[0].start == 0 && spans[0].end == len(s) {
+		return true
+	}
+	return false
+}
+
+func isCompositeMapKeySubCandidate(s string) bool {
+	if len(s) < 4 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "null":
+		return false
+	}
+	return true
+}
+
+// TrackMapKeySecret records a confirmed sensitive/identity string for JSON
+// object key masking in RedactMask / RedactStrict reports:
+//   - Exact JSON map-key match applies to ALL non-empty values (including short
+//     digits like "123" and literal-like strings such as "true"/"false"/"null").
+//   - Controlled composite map-key substring match applies only to >= 4-char
+//     non-boolean/null tokens without enabling global free-text scrubbing.
+func (r *Redactor) TrackMapKeySecret(val string) {
+	if r == nil || r.IsOff() {
+		return
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || isAlreadyMaskedLiteral(trimmed) {
+		return
+	}
+	r.mu.Lock()
+	if r.mapKeySecrets == nil {
+		r.mapKeySecrets = make(map[string]bool)
+	}
+	if !r.mapKeySecrets[trimmed] {
+		r.mapKeySecrets[trimmed] = true
+		if isCompositeMapKeySubCandidate(trimmed) {
+			r.mapKeyReplacerDirty = true
+		}
+	}
+	if val != trimmed && !isAlreadyMaskedLiteral(val) {
+		r.mapKeySecrets[val] = true
+	}
+	r.mu.Unlock()
+}
+
+func isShortStructuredTokenCandidate(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || len(trimmed) >= 4 || isAlreadyMaskedLiteral(trimmed) {
+		return false
+	}
+	switch strings.ToLower(trimmed) {
+	case "true", "false", "null":
+		return false
+	}
+	return true
+}
+
+func ContainsStructuredTokenSecret(label string, shortSecrets []string) bool {
+	if label == "" || len(shortSecrets) == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(label)
+	for _, tok := range shortSecrets {
+		if tok == "" {
+			continue
+		}
+		if label == tok || trimmed == tok {
+			return true
+		}
+		cur := 0
+		for cur < len(label) {
+			idx := strings.Index(label[cur:], tok)
+			if idx < 0 {
+				break
+			}
+			pos := cur + idx
+			end := pos + len(tok)
+			leftOK := true
+			rightOK := true
+			if pos > 0 {
+				prev, _ := utf8.DecodeLastRuneInString(label[:pos])
+				leftOK = !isUnicodeAlnum(prev)
+			}
+			if end < len(label) {
+				next, _ := utf8.DecodeRuneInString(label[end:])
+				rightOK = !isUnicodeAlnum(next)
+			}
+			if leftOK && rightOK {
+				return true
+			}
+			cur = pos + 1
+		}
+	}
+	return false
+}
+
+func (r *Redactor) collectShortStructuredSecrets() []string {
+	if r == nil || r.IsOff() {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.mapKeySecrets) == 0 && len(r.credentials) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, src := range []map[string]bool{r.mapKeySecrets, r.credentials} {
+		for k := range src {
+			t := strings.TrimSpace(k)
+			if isShortStructuredTokenCandidate(t) && !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	return out
+}
+
+func (r *Redactor) matchesMapKeySecret(val string) bool {
+	if r == nil || val == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(val)
+	r.mu.RLock()
+	if r.mapKeySecrets[val] || r.mapKeySecrets[trimmed] {
+		r.mu.RUnlock()
+		return true
+	}
+	needCompile := r.mapKeyReplacerDirty
+	repl := r.mapKeyReplacer
+	r.mu.RUnlock()
+
+	if needCompile {
+		r.mu.Lock()
+		if r.mapKeyReplacerDirty {
+			subs := make([]string, 0, len(r.mapKeySecrets))
+			for mk := range r.mapKeySecrets {
+				if isCompositeMapKeySubCandidate(mk) {
+					subs = append(subs, mk)
+				}
+			}
+			slices.SortFunc(subs, func(a, b string) int {
+				if len(a) != len(b) {
+					return len(b) - len(a)
+				}
+				return strings.Compare(a, b)
+			})
+			if len(subs) == 0 {
+				r.mapKeyReplacer = nil
+			} else {
+				pairs := make([]string, 0, len(subs)*2)
+				for _, s := range subs {
+					pairs = append(pairs, s, "")
+				}
+				r.mapKeyReplacer = strings.NewReplacer(pairs...)
+			}
+			r.mapKeyReplacerDirty = false
+		}
+		repl = r.mapKeyReplacer
+		r.mu.Unlock()
+	}
+	if repl != nil && len(repl.Replace(val)) != len(val) {
+		return true
+	}
+	if short := r.collectShortStructuredSecrets(); len(short) > 0 && ContainsStructuredTokenSecret(val, short) {
+		return true
+	}
+	return false
 }
 
 // TrackCredential records an explicit framework-managed credential (such as an AI
@@ -323,8 +583,67 @@ func (r *Redactor) TrackCredential(val string) {
 	r.mu.Unlock()
 }
 
+// mergeTrackedSecretsFrom propagates runtime-discovered secrets, explicit
+// credentials, and map-key/identity literals from a child sub-case Redactor
+// back into the parent Redactor without copying sub-case-only extraKeys.
+func (r *Redactor) mergeTrackedSecretsFrom(src *Redactor) {
+	if r == nil || src == nil || r == src {
+		return
+	}
+	src.mu.RLock()
+	creds := make([]string, 0, len(src.credentials))
+	for c := range src.credentials {
+		creds = append(creds, c)
+	}
+	secs := make([]string, 0, len(src.secrets))
+	for s := range src.secrets {
+		secs = append(secs, s)
+	}
+	mks := make([]string, 0, len(src.mapKeySecrets))
+	for mk := range src.mapKeySecrets {
+		mks = append(mks, mk)
+	}
+	src.mu.RUnlock()
+
+	for _, c := range creds {
+		r.TrackCredential(c)
+	}
+	if r.IsOff() {
+		return
+	}
+	for _, s := range secs {
+		r.TrackSecret(s)
+	}
+	for _, mk := range mks {
+		r.TrackMapKeySecret(mk)
+	}
+}
+
+func goQuotedInnerEscape(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	q := strconv.Quote(s)
+	if len(q) < 2 {
+		return "", false
+	}
+	inner := q[1 : len(q)-1]
+	if inner == s {
+		return "", false
+	}
+	return inner, true
+}
+
+func goQuotedInnerValue(s string) string {
+	q := strconv.Quote(s)
+	if len(q) >= 2 {
+		return q[1 : len(q)-1]
+	}
+	return s
+}
+
 // ContainsTrackedSecret reports whether s contains any tracked runtime secret or
-// explicit credential (raw or URL-query-escaped).
+// explicit credential (raw, URL-query-escaped, or Go-quote-escaped).
 func (r *Redactor) ContainsTrackedSecret(s string) bool {
 	if r == nil || s == "" {
 		return false
@@ -342,6 +661,9 @@ func containsSecretValue(s string, values map[string]bool) bool {
 		if esc := url.QueryEscape(value); esc != value && strings.Contains(s, esc) {
 			return true
 		}
+		if qInner, ok := goQuotedInnerEscape(value); ok && strings.Contains(s, qInner) {
+			return true
+		}
 	}
 	return false
 }
@@ -354,7 +676,7 @@ func (r *Redactor) safeCause(err error) error {
 	}
 	raw := err.Error()
 	r.mu.RLock()
-	exposed := containsSecretValue(raw, r.credentials)
+	exposed := containsSecretValue(raw, r.credentials) || containsSecretValue(raw, r.secrets) || containsSecretValue(raw, r.mapKeySecrets)
 	r.mu.RUnlock()
 	if !exposed {
 		return err
@@ -371,7 +693,7 @@ func (r *Redactor) safeCause(err error) error {
 
 func (r *Redactor) scrubLogText(msg string) string {
 	if !r.IsOff() {
-		return r.ScrubText(msg)
+		return r.scrubDiagnosticText(msg)
 	}
 	if r != nil {
 		r.mu.RLock()
@@ -727,8 +1049,465 @@ func (r *Redactor) trackHeaderSecret(key, val string) {
 		_ = r.maskCookieHeader(val, lower == "set-cookie")
 		return
 	}
+	if IsURLHeaderName(lower) {
+		HarvestURLStringSecrets(val, lower == "refresh", func(k string) bool {
+			return isSensitiveOrIdentityFieldName(k, r)
+		}, func(sec string) {
+			r.TrackSecret(sec)
+		})
+		return
+	}
 	if r.IsSensitiveKey(key) {
 		r.TrackSecret(val)
+	}
+}
+
+// IsURLHeaderName reports whether key is an HTTP header whose value carries a
+// URL or URL redirect/relation target (such as Referer, Location,
+// Content-Location, Link, Origin, Refresh, or X-Original-Url).
+func IsURLHeaderName(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "referer", "referrer", "location", "content-location", "link", "origin", "refresh",
+		"x-original-url", "x-rewrite-url", "x-forwarded-url", "content-base":
+		return true
+	default:
+		return false
+	}
+}
+
+type rfc8288LinkParam struct {
+	rawSep string
+	key    string
+	val    string
+	quoted bool
+	hasEq  bool
+}
+
+type rfc8288LinkEntry struct {
+	leadWS string
+	uriRef string
+	params []rfc8288LinkParam
+}
+
+func parseRFC8288LinkHeader(raw string) ([]rfc8288LinkEntry, bool) {
+	var entries []rfc8288LinkEntry
+	n := len(raw)
+	i := 0
+	for i < n {
+		wsStart := i
+		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= n || raw[i] != '<' {
+			return nil, false
+		}
+		leadWS := raw[wsStart:i]
+		i++ // skip '<'
+		uriStart := i
+		for i < n && raw[i] != '>' {
+			ch := raw[i]
+			if ch == '<' || ch <= 0x20 || ch == 0x7f {
+				return nil, false
+			}
+			i++
+		}
+		if i >= n || raw[i] != '>' {
+			return nil, false
+		}
+		uriRef := raw[uriStart:i]
+		if uriRef == "" {
+			return nil, false
+		}
+		i++ // skip '>'
+
+		entry := rfc8288LinkEntry{leadWS: leadWS, uriRef: uriRef}
+		for i < n {
+			pStart := i
+			for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			if raw[i] == ',' {
+				i++
+				if i >= n {
+					return nil, false
+				}
+				break
+			}
+			if raw[i] != ';' {
+				return nil, false
+			}
+			i++ // skip ';'
+			for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+				i++
+			}
+			rawSep := raw[pStart:i]
+			kStart := i
+			for i < n && raw[i] != '=' && raw[i] != ';' && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\t' {
+				if raw[i] == '<' || raw[i] == '>' || raw[i] == '"' {
+					return nil, false
+				}
+				i++
+			}
+			paramKey := raw[kStart:i]
+			if paramKey == "" {
+				return nil, false
+			}
+			for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+				i++
+			}
+			if i >= n || raw[i] != '=' {
+				entry.params = append(entry.params, rfc8288LinkParam{rawSep: rawSep, key: paramKey})
+				continue
+			}
+			i++ // skip '='
+			for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+				i++
+			}
+			if i < n && raw[i] == '"' {
+				i++ // skip opening '"'
+				var sb strings.Builder
+				closed := false
+				for i < n {
+					if raw[i] == '\\' {
+						if i+1 >= n {
+							return nil, false
+						}
+						sb.WriteByte(raw[i+1])
+						i += 2
+						continue
+					}
+					if raw[i] == '"' {
+						i++
+						closed = true
+						break
+					}
+					sb.WriteByte(raw[i])
+					i++
+				}
+				if !closed {
+					return nil, false
+				}
+				entry.params = append(entry.params, rfc8288LinkParam{
+					rawSep: rawSep,
+					key:    paramKey,
+					val:    sb.String(),
+					quoted: true,
+					hasEq:  true,
+				})
+			} else {
+				vStart := i
+				for i < n && raw[i] != ';' && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\t' {
+					if raw[i] == '"' || raw[i] == '<' || raw[i] == '>' {
+						return nil, false
+					}
+					i++
+				}
+				entry.params = append(entry.params, rfc8288LinkParam{
+					rawSep: rawSep,
+					key:    paramKey,
+					val:    raw[vStart:i],
+					hasEq:  true,
+				})
+			}
+		}
+		entries = append(entries, entry)
+	}
+	return entries, len(entries) > 0
+}
+
+func extractRefreshHeaderURL(raw string) (prefix, target string, ok bool) {
+	semi := strings.IndexByte(raw, ';')
+	if semi < 0 {
+		return "", "", false
+	}
+	lead := strings.TrimSpace(raw[:semi])
+	if lead == "" || !isPureDigits(lead) {
+		return "", "", false
+	}
+	rest := raw[semi+1:]
+	trimmedRest := strings.TrimLeft(rest, " \t")
+	if len(trimmedRest) < 4 || !strings.EqualFold(trimmedRest[:4], "url=") {
+		return "", "", false
+	}
+	wsLen := len(rest) - len(trimmedRest)
+	urlPart := strings.TrimSpace(trimmedRest[4:])
+	if urlPart == "" {
+		return "", "", false
+	}
+	if len(urlPart) >= 2 && ((urlPart[0] == '"' && urlPart[len(urlPart)-1] == '"') || (urlPart[0] == '\'' && urlPart[len(urlPart)-1] == '\'')) {
+		quote := string(urlPart[0])
+		inner := strings.TrimSpace(urlPart[1 : len(urlPart)-1])
+		if inner == "" {
+			return "", "", false
+		}
+		return raw[:semi+1+wsLen+4] + quote, inner + "\x00" + quote, true
+	}
+	return raw[:semi+1+wsLen+4], urlPart, true
+}
+
+type urlTokenUnescapeMode uint8
+
+const (
+	urlUnescapeNone urlTokenUnescapeMode = iota
+	urlUnescapeQuery
+	urlUnescapePathOrFrag
+)
+
+func unescapeURLToken(raw string, mode urlTokenUnescapeMode) string {
+	switch mode {
+	case urlUnescapeQuery:
+		if u, err := url.QueryUnescape(raw); err == nil {
+			return u
+		}
+	case urlUnescapePathOrFrag:
+		if u, err := url.PathUnescape(raw); err == nil {
+			if !isAlreadyMaskedLiteral(u) && strings.Contains(raw, "+") {
+				if qu, qErr := url.QueryUnescape(raw); qErr == nil && isAlreadyMaskedLiteral(qu) {
+					return qu
+				}
+			}
+			return u
+		}
+	}
+	return raw
+}
+
+func encodeRawURLStrictToken(s string) string {
+	const hexUpper = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '.' || c == '_' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexUpper[c>>4])
+			b.WriteByte(hexUpper[c&0x0f])
+		}
+	}
+	return b.String()
+}
+
+// For secret discovery only, preserve malformed percent signs literally and
+// decode the remaining valid escapes, as lenient HTTP parsers do. Never use
+// this representation to validate a URL or split its structural delimiters.
+func escapeInvalidPercents(s string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		if i+2 < len(s) && isASCIIHexByte(s[i+1]) && isASCIIHexByte(s[i+2]) {
+			i += 2
+			continue
+		}
+		b.WriteString(s[start:i])
+		b.WriteString("%25")
+		start = i + 1
+	}
+	if start == 0 {
+		return s
+	}
+	b.WriteString(s[start:])
+	return b.String()
+}
+
+func emitHarvestedURLTokenVariants(rawV string, mode urlTokenUnescapeMode, emit func(string)) {
+	if emit == nil {
+		return
+	}
+	// An encoded framework placeholder must remain stable on re-render.
+	if strings.Contains(rawV, "%") && isAlreadyMaskedLiteral(unescapeURLToken(rawV, mode)) {
+		return
+	}
+	seen := make([]string, 0, 4)
+	emitOnce := func(s string) {
+		t := strings.TrimSpace(s)
+		if t == "" || isAlreadyMaskedLiteral(t) {
+			return
+		}
+		for _, prev := range seen {
+			if prev == t {
+				return
+			}
+		}
+		seen = append(seen, t)
+		emit(t)
+	}
+	// Keep the original value and at most two decoding passes. Split query
+	// pairs before decoding, and account for both interpretations of '+'.
+	emitOnce(rawV)
+	if mode == urlUnescapeNone {
+		return
+	}
+	first := 0
+	for pass := 0; pass < 2 && first < len(seen); pass++ {
+		end := len(seen)
+		for _, candidate := range seen[first:end] {
+			escaped := escapeInvalidPercents(candidate)
+			emitOnce(unescapeURLToken(escaped, urlUnescapePathOrFrag))
+			if mode == urlUnescapeQuery && strings.Contains(escaped, "+") {
+				emitOnce(unescapeURLToken(escaped, urlUnescapeQuery))
+			}
+		}
+		first = end
+	}
+}
+
+func harvestDelimitedKVPairsMode(raw string, mode urlTokenUnescapeMode, isKeySensitive func(string) bool, emit func(string)) {
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		isEnd := i == len(raw)
+		if !isEnd && raw[i] != '&' && raw[i] != ';' {
+			continue
+		}
+		seg := raw[start:i]
+		if seg != "" {
+			if rawK, rawV, hasEq := strings.Cut(seg, "="); hasEq {
+				k := unescapeURLToken(rawK, mode)
+				keySens := isKeySensitive != nil && isKeySensitive(k)
+				if !keySens && isKeySensitive != nil && strings.Contains(k, "%") {
+					if k2, err := url.PathUnescape(k); err == nil && isKeySensitive(k2) {
+						keySens = true
+					}
+				}
+				if keySens {
+					emitHarvestedURLTokenVariants(rawV, mode, emit)
+				}
+			}
+		}
+		start = i + 1
+	}
+}
+
+func harvestDelimitedKVPairs(raw string, unescape bool, isKeySensitive func(string) bool, emit func(string)) {
+	mode := urlUnescapeNone
+	if unescape {
+		mode = urlUnescapeQuery
+	}
+	harvestDelimitedKVPairsMode(raw, mode, isKeySensitive, emit)
+}
+
+// HarvestURLStringSecrets extracts credentials and sensitive/identity query,
+// matrix-path, fragment, and userinfo tokens from an absolute or relative URL,
+// a Refresh header (when isRefresh is true), or an RFC 8288 Link header.
+func HarvestURLStringSecrets(raw string, isRefresh bool, isKeySensitive func(string) bool, emit func(string)) {
+	if emit == nil {
+		return
+	}
+	target := strings.TrimSpace(raw)
+	if target == "" || isAlreadyMaskedLiteral(target) {
+		return
+	}
+	if !isRefresh && strings.Contains(target, "<") && strings.Contains(target, ">") {
+		if entries, ok := parseRFC8288LinkHeader(target); ok {
+			for _, ent := range entries {
+				harvestSingleURLStringSecrets(ent.uriRef, isKeySensitive, emit)
+				for _, p := range ent.params {
+					if p.hasEq && isKeySensitive != nil && isKeySensitive(p.key) {
+						vTrim := strings.TrimSpace(p.val)
+						if vTrim != "" && !isAlreadyMaskedLiteral(vTrim) {
+							emit(vTrim)
+						}
+					}
+				}
+			}
+			return
+		}
+		// Best-effort scan of any <URI-Reference> spans even when trailing Link parameters are malformed.
+		rem := target
+		for {
+			open := strings.IndexByte(rem, '<')
+			if open < 0 {
+				break
+			}
+			closeRel := strings.IndexByte(rem[open+1:], '>')
+			if closeRel < 0 {
+				break
+			}
+			harvestSingleURLStringSecrets(rem[open+1:open+1+closeRel], isKeySensitive, emit)
+			rem = rem[open+1+closeRel+1:]
+		}
+		return
+	}
+	if isRefresh {
+		_, extracted, ok := extractRefreshHeaderURL(target)
+		if !ok {
+			return
+		}
+		if idx := strings.IndexByte(extracted, '\x00'); idx >= 0 {
+			target = extracted[:idx]
+		} else {
+			target = extracted
+		}
+	}
+	harvestSingleURLStringSecrets(target, isKeySensitive, emit)
+}
+
+func extractRawURLFragment(rawURL string) (beforeFrag, rawFrag string, hasFrag bool) {
+	if idx := strings.IndexByte(rawURL, '#'); idx >= 0 {
+		return rawURL[:idx], rawURL[idx+1:], true
+	}
+	return rawURL, "", false
+}
+
+func harvestSingleURLStringSecrets(target string, isKeySensitive func(string) bool, emit func(string)) {
+	target = strings.TrimSpace(target)
+	if target == "" || isAlreadyMaskedLiteral(target) {
+		return
+	}
+	_, rawFragFromInput, hasRawFrag := extractRawURLFragment(target)
+	u, err := url.Parse(target)
+	if err != nil || u == nil || u.Opaque != "" {
+		rest := target
+		if fIdx := strings.IndexByte(rest, '#'); fIdx >= 0 {
+			harvestDelimitedKVPairsMode(rest[fIdx+1:], urlUnescapePathOrFrag, isKeySensitive, emit)
+			rest = rest[:fIdx]
+		}
+		if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+			harvestDelimitedKVPairsMode(rest[qIdx+1:], urlUnescapeQuery, isKeySensitive, emit)
+			rest = rest[:qIdx]
+		}
+		for _, seg := range strings.Split(rest, "/") {
+			if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+				harvestDelimitedKVPairsMode(seg[semi+1:], urlUnescapePathOrFrag, isKeySensitive, emit)
+			}
+		}
+		return
+	}
+
+	if u.User != nil {
+		if user := strings.TrimSpace(u.User.Username()); user != "" && !isAlreadyMaskedLiteral(user) {
+			emit(user)
+		}
+		if pwd, hasPwd := u.User.Password(); hasPwd {
+			if p := strings.TrimSpace(pwd); p != "" && !isAlreadyMaskedLiteral(p) {
+				emit(p)
+			}
+		}
+	}
+	if escPath := u.EscapedPath(); escPath != "" {
+		for _, seg := range strings.Split(escPath, "/") {
+			if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+				harvestDelimitedKVPairsMode(seg[semi+1:], urlUnescapePathOrFrag, isKeySensitive, emit)
+			}
+		}
+	}
+	if u.RawQuery != "" {
+		harvestDelimitedKVPairsMode(u.RawQuery, urlUnescapeQuery, isKeySensitive, emit)
+	}
+	rawFrag := u.EscapedFragment()
+	if hasRawFrag {
+		rawFrag = rawFragFromInput
+	}
+	if rawFrag != "" {
+		harvestDelimitedKVPairsMode(rawFrag, urlUnescapePathOrFrag, isKeySensitive, emit)
 	}
 }
 
@@ -897,6 +1676,9 @@ func (r *Redactor) ScrubText(text string) string {
 			if esc := url.QueryEscape(sec); esc != "" && esc != sec && strings.Contains(out, esc) {
 				out = strings.ReplaceAll(out, esc, url.QueryEscape(masked))
 			}
+			if qInner, ok := goQuotedInnerEscape(sec); ok && strings.Contains(out, qInner) {
+				out = strings.ReplaceAll(out, qInner, goQuotedInnerValue(masked))
+			}
 		}
 	} else {
 		r.mu.RUnlock()
@@ -954,12 +1736,11 @@ func (r *Redactor) RedactURL(rawURL string) string {
 		pwd, hasPwd := u.User.Password()
 		newUser := user
 		newPwd := pwd
+		if user != "" {
+			newUser = r.MaskValue(user)
+		}
 		if hasPwd && pwd != "" {
 			newPwd = r.MaskValue(pwd)
-			newUser = r.ScrubText(user)
-		} else if user != "" {
-			// Single-token userinfo (e.g. https://sk_live_xxx:@host or https://ghp_xxx@host).
-			newUser = r.MaskValue(user)
 		}
 		if newUser != user || newPwd != pwd {
 			if hasPwd {
@@ -979,12 +1760,13 @@ func (r *Redactor) RedactURL(rawURL string) string {
 		}
 	}
 
-	if u.Path != "" {
-		newPath := r.redactURLPath(u.Path)
-		if newPath != u.Path {
-			u.Path = newPath
-			u.RawPath = ""
-			changed = true
+	if escPath := u.EscapedPath(); escPath != "" {
+		if newEscPath, pChanged := r.redactEscapedURLPath(escPath); pChanged {
+			if unescPath, pErr := url.PathUnescape(newEscPath); pErr == nil {
+				u.Path = unescPath
+				u.RawPath = newEscPath
+				changed = true
+			}
 		}
 	}
 
@@ -995,12 +1777,18 @@ func (r *Redactor) RedactURL(rawURL string) string {
 		}
 	}
 
-	if u.Fragment != "" {
-		newFrag := r.redactFragmentText(u.Fragment)
-		if newFrag != u.Fragment {
-			u.Fragment = newFrag
-			u.RawFragment = ""
-			changed = true
+	_, rawFragFromInput, hasRawFrag := extractRawURLFragment(rawURL)
+	rawFrag := u.EscapedFragment()
+	if hasRawFrag {
+		rawFrag = rawFragFromInput
+	}
+	if rawFrag != "" {
+		if newEscFrag, fChanged := r.redactEscapedURLFragment(rawFrag); fChanged {
+			if unescFrag, fErr := url.PathUnescape(newEscFrag); fErr == nil {
+				u.Fragment = unescFrag
+				u.RawFragment = newEscFrag
+				changed = true
+			}
 		}
 	}
 
@@ -1010,125 +1798,52 @@ func (r *Redactor) RedactURL(rawURL string) string {
 	return r.ScrubText(rawURL)
 }
 
-// redactFragmentText sanitizes an already-unescaped URL fragment (supporting
-// OAuth/OIDC `#access_token=...&...` and `#a=1;token=...` as well as free-form
-// fragments) while returning unescaped UTF-8 so url.URL.String() fragment-escapes
-// it once without double-encoding '%' and stays strictly idempotent on re-runs.
-func (r *Redactor) redactFragmentText(frag string) string {
-	if strings.Contains(frag, "=") {
-		var b strings.Builder
-		b.Grow(len(frag))
-		changed := false
-		start := 0
-		for i := 0; i <= len(frag); i++ {
-			isEnd := i == len(frag)
-			if !isEnd && frag[i] != '&' && frag[i] != ';' {
-				continue
-			}
-			seg := frag[start:i]
-			if seg != "" {
-				k, v, hasEq := strings.Cut(seg, "=")
-				if !hasEq {
-					clean := r.ScrubText(k)
-					if clean != k {
-						changed = true
-					}
-					b.WriteString(clean)
-				} else if r.IsSensitiveKey(k) {
-					if v != "" {
-						masked := r.MaskValue(v)
-						if masked != v {
-							changed = true
-						}
-						b.WriteString(k)
-						b.WriteByte('=')
-						b.WriteString(masked)
-					} else {
-						b.WriteString(seg)
-					}
-				} else {
-					clean := r.redactKeyValLabels(r.scrubURLsInText(v))
-					if clean != v {
-						changed = true
-					}
-					b.WriteString(k)
-					b.WriteByte('=')
-					b.WriteString(clean)
-				}
-			}
-			if !isEnd {
-				b.WriteByte(frag[i])
-			}
-			start = i + 1
-		}
-		if changed {
-			return b.String()
-		}
+func (r *Redactor) redactRawDelimitedParams(rawParams string, queryMode bool) (string, bool) {
+	unescMode := urlUnescapePathOrFrag
+	encodeVal := encodeRawURLStrictToken
+	if queryMode {
+		unescMode = urlUnescapeQuery
+		encodeVal = url.QueryEscape
 	}
-	return r.redactKeyValLabels(r.scrubURLsInText(frag))
-}
-
-func (r *Redactor) redactURLPath(rawPath string) string {
-	parts := strings.Split(rawPath, "/")
-	for i, seg := range parts {
-		if seg == "" {
-			continue
-		}
-		mparts := strings.Split(seg, ";")
-		mparts[0] = r.redactKeyValLabels(mparts[0])
-		for j := 1; j < len(mparts); j++ {
-			mseg := mparts[j]
-			if k, v, ok := strings.Cut(mseg, "="); ok && r.IsSensitiveKey(k) {
-				if v != "" {
-					mparts[j] = k + "=" + r.MaskValue(v)
-				}
-			} else {
-				mparts[j] = r.redactKeyValLabels(mseg)
-			}
-		}
-		parts[i] = strings.Join(mparts, ";")
-	}
-	return strings.Join(parts, "/")
-}
-
-func (r *Redactor) redactDelimitedQuery(rawQuery string) (string, bool) {
 	var b strings.Builder
-	b.Grow(len(rawQuery))
+	b.Grow(len(rawParams))
 	changed := false
 	start := 0
-	for i := 0; i <= len(rawQuery); i++ {
-		isEnd := i == len(rawQuery)
-		if !isEnd && rawQuery[i] != '&' && rawQuery[i] != ';' {
+	for i := 0; i <= len(rawParams); i++ {
+		isEnd := i == len(rawParams)
+		if !isEnd && rawParams[i] != '&' && rawParams[i] != ';' {
 			continue
 		}
-		seg := rawQuery[start:i]
+		seg := rawParams[start:i]
 		if seg != "" {
 			rawK, rawV, hasEq := strings.Cut(seg, "=")
 			if !hasEq {
-				unesc, err := url.QueryUnescape(rawK)
-				if err != nil {
-					unesc = rawK
-				}
+				unesc := unescapeURLToken(rawK, unescMode)
 				clean := r.ScrubText(unesc)
 				if clean != unesc {
-					b.WriteString(url.QueryEscape(clean))
+					b.WriteString(encodeVal(clean))
 					changed = true
 				} else {
 					b.WriteString(seg)
 				}
 			} else {
-				key, errK := url.QueryUnescape(rawK)
-				if errK != nil {
-					key = rawK
-				}
-				val, errV := url.QueryUnescape(rawV)
-				if errV != nil {
-					val = rawV
-				}
-				if r.IsSensitiveKey(key) || r.isExactCredential(val) {
+				key := unescapeURLToken(rawK, unescMode)
+				val := unescapeURLToken(rawV, unescMode)
+				if isAlreadyMaskedLiteral(val) {
+					masked := r.MaskValue(val)
+					enc := encodeVal(masked)
+					if masked != val {
+						changed = true
+						b.WriteString(rawK)
+						b.WriteByte('=')
+						b.WriteString(enc)
+					} else {
+						b.WriteString(seg)
+					}
+				} else if isSensitiveOrIdentityFieldName(key, r) || r.isExactCredential(val) || r.isExactNonTrivialMapKeySecret(val) {
 					if val != "" {
 						masked := r.MaskValue(val)
-						enc := url.QueryEscape(masked)
+						enc := encodeVal(masked)
 						if enc != rawV {
 							changed = true
 						}
@@ -1143,7 +1858,7 @@ func (r *Redactor) redactDelimitedQuery(rawQuery string) (string, bool) {
 					if clean != val {
 						b.WriteString(rawK)
 						b.WriteByte('=')
-						b.WriteString(url.QueryEscape(clean))
+						b.WriteString(encodeVal(clean))
 						changed = true
 					} else {
 						b.WriteString(seg)
@@ -1152,14 +1867,223 @@ func (r *Redactor) redactDelimitedQuery(rawQuery string) (string, bool) {
 			}
 		}
 		if !isEnd {
-			b.WriteByte(rawQuery[i])
+			b.WriteByte(rawParams[i])
 		}
 		start = i + 1
 	}
 	if !changed {
-		return rawQuery, false
+		return rawParams, false
 	}
 	return b.String(), true
+}
+
+func (r *Redactor) redactEscapedURLFragment(rawFrag string) (string, bool) {
+	if strings.Contains(rawFrag, "=") {
+		if out, changed := r.redactRawDelimitedParams(rawFrag, false); changed {
+			return out, true
+		}
+	}
+	unesc := unescapeURLToken(rawFrag, urlUnescapePathOrFrag)
+	clean := r.redactKeyValLabels(r.scrubURLsInText(unesc))
+	if clean != unesc {
+		return encodeRawURLStrictToken(clean), true
+	}
+	return rawFrag, false
+}
+
+func (r *Redactor) redactEscapedURLPath(rawEscPath string) (string, bool) {
+	parts := strings.Split(rawEscPath, "/")
+	changed := false
+	for i, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		baseSeg, matrixRest, hasSemi := strings.Cut(seg, ";")
+		unescBase := unescapeURLToken(baseSeg, urlUnescapePathOrFrag)
+		cleanBase := r.redactKeyValLabels(unescBase)
+		newBase := baseSeg
+		if cleanBase != unescBase {
+			newBase = encodeRawURLStrictToken(cleanBase)
+			changed = true
+		}
+		if !hasSemi {
+			parts[i] = newBase
+			continue
+		}
+		newMatrix, mChanged := r.redactRawDelimitedParams(matrixRest, false)
+		if mChanged {
+			changed = true
+		}
+		parts[i] = newBase + ";" + newMatrix
+	}
+	if !changed {
+		return rawEscPath, false
+	}
+	return strings.Join(parts, "/"), true
+}
+
+func (r *Redactor) redactDelimitedQuery(rawQuery string) (string, bool) {
+	return r.redactRawDelimitedParams(rawQuery, true)
+}
+
+func (r *Redactor) isExactNonTrivialMapKeySecret(val string) bool {
+	if r == nil || val == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return false
+	}
+	switch strings.ToLower(trimmed) {
+	case "true", "false", "null":
+		return false
+	}
+	if isPureDigits(trimmed) && len(trimmed) < 4 {
+		return false
+	}
+	r.mu.RLock()
+	ok := r.mapKeySecrets[val] || r.mapKeySecrets[trimmed]
+	r.mu.RUnlock()
+	return ok
+}
+
+func isAllowedWebURLHeaderScheme(scheme string) bool {
+	switch strings.ToLower(scheme) {
+	case "", "http", "https", "ws", "wss":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasMalformedPercentEscape(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' {
+			if i+2 >= len(s) || !isASCIIHexByte(s[i+1]) || !isASCIIHexByte(s[i+2]) {
+				return true
+			}
+			i += 2
+		}
+	}
+	return false
+}
+
+func isASCIIHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func (r *Redactor) redactStrictParsedURL(rawURL string) (string, bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return rawURL, true
+	}
+	if isAlreadyMaskedLiteral(trimmed) {
+		return r.MaskValue(trimmed), true
+	}
+	for _, ch := range trimmed {
+		if unicode.IsControl(ch) || unicode.IsSpace(ch) {
+			return "", false
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Opaque != "" || !isAllowedWebURLHeaderScheme(u.Scheme) {
+		return "", false
+	}
+	// Reject relative schemeless authority-like strings containing '@' before path/?/#
+	// that Go's url.Parse placed into Path rather than User (e.g. "violet@host/path").
+	if u.Scheme == "" && u.Host == "" && strings.ContainsRune(u.Path, '@') {
+		slashIdx := strings.IndexByte(u.Path, '/')
+		atIdx := strings.IndexByte(u.Path, '@')
+		if slashIdx < 0 || atIdx < slashIdx {
+			return "", false
+		}
+	}
+	if hasMalformedPercentEscape(trimmed) || hasMalformedPercentEscape(u.RawQuery) || hasMalformedPercentEscape(u.EscapedPath()) {
+		return "", false
+	}
+	return r.RedactURL(trimmed), true
+}
+
+// RedactURLHeaderValue sanitizes URL-bearing HTTP headers (Referer, Location,
+// Content-Location, Origin, Refresh, X-Original-Url, etc.), handling absolute
+// and relative URLs, userinfo credentials, matrix/query/fragment tokens, and
+// failing closed by masking the entire value whenever the header cannot be
+// unambiguously parsed as a valid URL.
+func (r *Redactor) RedactURLHeaderValue(headerName, val string) string {
+	if r.IsOff() || val == "" {
+		return val
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return val
+	}
+	if isAlreadyMaskedLiteral(trimmed) {
+		return r.MaskValue(trimmed)
+	}
+	if strings.EqualFold(strings.TrimSpace(headerName), "Link") {
+		entries, ok := parseRFC8288LinkHeader(val)
+		if !ok {
+			return r.MaskValue(val)
+		}
+		var sb strings.Builder
+		for idx, ent := range entries {
+			if idx > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(ent.leadWS)
+			cleanURI, uOK := r.redactStrictParsedURL(ent.uriRef)
+			if !uOK {
+				return r.MaskValue(val)
+			}
+			sb.WriteByte('<')
+			sb.WriteString(cleanURI)
+			sb.WriteByte('>')
+			for _, p := range ent.params {
+				sb.WriteString(p.rawSep)
+				sb.WriteString(p.key)
+				if !p.hasEq {
+					continue
+				}
+				sb.WriteByte('=')
+				safeVal := p.val
+				if isSensitiveOrIdentityFieldName(p.key, r) || r.isExactCredential(p.val) || r.isExactNonTrivialMapKeySecret(p.val) {
+					if p.val != "" {
+						safeVal = r.MaskValue(p.val)
+					}
+				} else {
+					safeVal = r.scrubDiagnosticText(p.val)
+				}
+				if p.quoted || strings.ContainsAny(safeVal, " \t;,\"<>") {
+					sb.WriteString(strconv.Quote(safeVal))
+				} else {
+					sb.WriteString(safeVal)
+				}
+			}
+		}
+		return sb.String()
+	}
+	if strings.EqualFold(strings.TrimSpace(headerName), "Refresh") {
+		prefix, extracted, ok := extractRefreshHeaderURL(val)
+		if !ok {
+			return r.MaskValue(val)
+		}
+		quote := ""
+		target := extracted
+		if idx := strings.IndexByte(extracted, '\x00'); idx >= 0 {
+			target = extracted[:idx]
+			quote = extracted[idx+1:]
+		}
+		cleanURL, uOK := r.redactStrictParsedURL(target)
+		if !uOK {
+			return r.MaskValue(val)
+		}
+		return prefix + cleanURL + quote
+	}
+	cleanURL, ok := r.redactStrictParsedURL(trimmed)
+	if !ok {
+		return r.MaskValue(val)
+	}
+	return cleanURL
 }
 
 // RedactHeaderMap returns a sanitized copy of request headers.
@@ -1177,10 +2101,12 @@ func (r *Redactor) RedactHeaderMap(hdrs map[string]string) map[string]string {
 			out[k] = r.maskCookieHeader(v, true)
 		case lower == "authorization" || lower == "proxy-authorization":
 			out[k] = r.maskAuthHeaderValue(v)
+		case IsURLHeaderName(lower):
+			out[k] = r.RedactURLHeaderValue(lower, v)
 		case r.IsSensitiveKey(k) || r.isExactCredential(v):
 			out[k] = r.MaskValue(v)
 		default:
-			out[k] = r.ScrubText(v)
+			out[k] = r.scrubDiagnosticText(v)
 		}
 	}
 	return out
@@ -1203,10 +2129,12 @@ func (r *Redactor) RedactHTTPHeader(hdrs http.Header) http.Header {
 				cp[i] = r.maskCookieHeader(v, false)
 			case lower == "authorization" || lower == "proxy-authorization":
 				cp[i] = r.maskAuthHeaderValue(v)
+			case IsURLHeaderName(lower):
+				cp[i] = r.RedactURLHeaderValue(lower, v)
 			case r.IsSensitiveKey(k) || r.isExactCredential(v):
 				cp[i] = r.MaskValue(v)
 			default:
-				cp[i] = r.ScrubText(v)
+				cp[i] = r.scrubDiagnosticText(v)
 			}
 		}
 		out[k] = cp
@@ -1214,18 +2142,515 @@ func (r *Redactor) RedactHTTPHeader(hdrs http.Header) http.Header {
 	return out
 }
 
-// RedactBody sanitizes JSON, form-urlencoded, or free-text HTTP bodies.
+const (
+	maxRawMultipartParseBytes     = 8 << 20   // 8 MiB bounded raw multipart parse budget
+	maxRawMultipartParts          = 1024      // maximum parts per raw multipart message
+	maxRawMultipartTextFieldBytes = 256 << 10 // 256 KiB maximum per non-file text field
+)
+
+type rawMultipartPartSummary struct {
+	name        string
+	value       string
+	fileName    string
+	contentType string
+	size        int64
+	isFile      bool
+}
+
+type parsedRawMultipart struct {
+	parts             []rawMultipartPartSummary
+	ok                bool
+	harvestIncomplete bool
+}
+
+func isFoxMultipartSummaryBody(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	lines := strings.Split(trimmed, "\n")
+	start := 0
+	first := strings.TrimSpace(lines[0])
+	if strings.HasPrefix(first, "[multipart/") && strings.Contains(first, "; wireBytes=") && strings.HasSuffix(first, "]") {
+		start = 1
+	}
+	if start == len(lines) {
+		return start == 1
+	}
+	for _, line := range lines[start:] {
+		l := strings.TrimSpace(line)
+		if l == "" {
+			continue
+		}
+		if !strings.HasPrefix(l, `-- field "`) && !strings.HasPrefix(l, `-- file  "`) && !strings.HasPrefix(l, `-- file "`) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiHasPrefixFold(b []byte, lowerPrefix string) bool {
+	if len(b) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiHasMultipartHeaderAfterBoundary(afterLine []byte) bool {
+	window := afterLine
+	if len(window) > 4096 {
+		window = window[:4096]
+	}
+	offset := 0
+	for offset < len(window) {
+		nlRel := bytes.IndexByte(window[offset:], '\n')
+		var line []byte
+		if nlRel < 0 {
+			line = window[offset:]
+			offset = len(window)
+		} else {
+			line = window[offset : offset+nlRel]
+			offset += nlRel + 1
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return false
+		}
+		if asciiHasPrefixFold(trimmed, "content-disposition:") || asciiHasPrefixFold(trimmed, "content-type:") {
+			return true
+		}
+	}
+	return false
+}
+
+func findMultipartBoundaryBounded(raw []byte) (boundary string, boundaryOffset int, overflowMultipart bool) {
+	if len(raw) == 0 {
+		return "", 0, false
+	}
+	checkCandidateAt := func(lineStart int) (string, int, bool) {
+		nlRel := bytes.IndexByte(raw[lineStart:], '\n')
+		var line []byte
+		var nextPos int
+		if nlRel < 0 {
+			line = raw[lineStart:]
+			nextPos = len(raw)
+		} else {
+			line = raw[lineStart : lineStart+nlRel]
+			nextPos = lineStart + nlRel + 1
+		}
+		trimmedLine := bytes.TrimSpace(line)
+		if len(trimmedLine) <= 2 || len(trimmedLine) > 260 || !bytes.HasPrefix(trimmedLine, []byte("--")) {
+			return "", nextPos, false
+		}
+		if bytes.HasPrefix(trimmedLine, []byte(`-- field "`)) || bytes.HasPrefix(trimmedLine, []byte(`-- file `)) {
+			return "", nextPos, false
+		}
+		cand := strings.TrimSuffix(string(trimmedLine[2:]), "--")
+		if cand == "" || len(cand) > 256 {
+			return "", nextPos, false
+		}
+		if nextPos < len(raw) && asciiHasMultipartHeaderAfterBoundary(raw[nextPos:]) {
+			return cand, nextPos, true
+		}
+		return "", nextPos, false
+	}
+
+	firstNonWS := 0
+	for firstNonWS < len(raw) && (raw[firstNonWS] == ' ' || raw[firstNonWS] == '\t' || raw[firstNonWS] == '\r' || raw[firstNonWS] == '\n') {
+		firstNonWS++
+	}
+	if firstNonWS+2 < len(raw) && raw[firstNonWS] == '-' && raw[firstNonWS+1] == '-' {
+		if cand, _, ok := checkCandidateAt(firstNonWS); ok {
+			if firstNonWS >= maxRawMultipartParseBytes {
+				return "", 0, true
+			}
+			return cand, firstNonWS, false
+		}
+	}
+
+	pos := 0
+	for pos < len(raw) {
+		idx := bytes.Index(raw[pos:], []byte("\n--"))
+		if idx < 0 {
+			break
+		}
+		lineStart := pos + idx + 1
+		cand, nextPos, ok := checkCandidateAt(lineStart)
+		if ok {
+			if lineStart >= maxRawMultipartParseBytes {
+				return "", 0, true
+			}
+			return cand, lineStart, false
+		}
+		if nextPos <= pos {
+			pos = lineStart + 2
+		} else {
+			pos = nextPos
+		}
+	}
+	return "", 0, false
+}
+
+func looksLikeRawMultipartPayload(ctLower string, trimmed []byte) bool {
+	if len(trimmed) == 0 || isFoxMultipartSummaryBody(string(trimmed)) {
+		return false
+	}
+	if strings.Contains(ctLower, "multipart/form-data") {
+		return true
+	}
+	cand, _, overflow := findMultipartBoundaryBounded(trimmed)
+	return cand != "" || overflow
+}
+
+func sniffLeadingMultipartBoundary(raw []byte) (string, int, bool) {
+	if cand, off, overflow := findMultipartBoundaryBounded(raw); cand != "" || overflow {
+		return cand, off, overflow
+	}
+	firstNonWS := 0
+	for firstNonWS < len(raw) && (raw[firstNonWS] == ' ' || raw[firstNonWS] == '\t' || raw[firstNonWS] == '\r' || raw[firstNonWS] == '\n') {
+		firstNonWS++
+	}
+	trimmed := raw[firstNonWS:]
+	if !bytes.HasPrefix(trimmed, []byte("--")) {
+		return "", 0, false
+	}
+	nl := bytes.IndexByte(trimmed, '\n')
+	if nl <= 2 || nl > 260 {
+		return "", 0, false
+	}
+	cand := strings.TrimSpace(string(trimmed[2:nl]))
+	cand = strings.TrimSuffix(cand, "--")
+	if cand == "" || len(cand) > 256 {
+		return "", 0, false
+	}
+	return cand, firstNonWS, false
+}
+
+func truncateValidUTF8Prefix(b []byte) string {
+	end := len(b)
+	for end > 0 && !utf8.Valid(b[:end]) {
+		end--
+	}
+	return string(b[:end])
+}
+
+func parseRawMultipartBounded(raw []byte, contentType string) parsedRawMultipart {
+	if len(raw) == 0 {
+		return parsedRawMultipart{ok: false, harvestIncomplete: true}
+	}
+	var out parsedRawMultipart
+	forceFailClosed := false
+	scanSlice := raw
+	if len(scanSlice) > maxRawMultipartParseBytes {
+		scanSlice = scanSlice[:maxRawMultipartParseBytes]
+		forceFailClosed = true
+		out.harvestIncomplete = true
+	}
+	var boundary string
+	boundaryStart := 0
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
+		boundary = params["boundary"]
+	} else {
+		forceFailClosed = true
+	}
+	if boundary == "" || len(boundary) > 256 {
+		forceFailClosed = true
+		var overflow bool
+		boundary, boundaryStart, overflow = sniffLeadingMultipartBoundary(raw)
+		if overflow || boundary == "" {
+			out.harvestIncomplete = true
+			return out
+		}
+	} else {
+		delim := []byte("--" + boundary)
+		if !bytes.HasPrefix(bytes.TrimLeft(scanSlice, " \t\r\n"), delim) {
+			if idx := bytes.Index(scanSlice, append([]byte("\n--"), []byte(boundary)...)); idx >= 0 {
+				boundaryStart = idx + 1
+			}
+		}
+	}
+	if boundaryStart > 0 && boundaryStart < len(scanSlice) {
+		scanSlice = scanSlice[boundaryStart:]
+	}
+	mr := multipart.NewReader(bytes.NewReader(scanSlice), boundary)
+	var totalBytes int64
+	for partIdx := 0; ; partIdx++ {
+		if partIdx >= maxRawMultipartParts {
+			out.ok = false
+			out.harvestIncomplete = true
+			return out
+		}
+		part, pErr := mr.NextRawPart()
+		if errors.Is(pErr, io.EOF) {
+			out.ok = !forceFailClosed
+			return out
+		}
+		if pErr != nil {
+			out.ok = false
+			out.harvestIncomplete = true
+			return out
+		}
+		cd := part.Header.Get("Content-Disposition")
+		disp, dispParams, cdErr := mime.ParseMediaType(cd)
+		if cdErr != nil || !strings.EqualFold(disp, "form-data") {
+			_ = part.Close()
+			out.ok = false
+			out.harvestIncomplete = true
+			return out
+		}
+		fieldName := dispParams["name"]
+		fileName, hasFile := dispParams["filename"]
+		if !hasFile {
+			fileName, hasFile = dispParams["filename*"]
+		}
+		partCT := strings.TrimSpace(part.Header.Get("Content-Type"))
+		if hasFile {
+			rem := int64(maxRawMultipartParseBytes) - totalBytes
+			if rem < 0 {
+				rem = 0
+			}
+			n, copyErr := io.Copy(io.Discard, io.LimitReader(part, rem+1))
+			_ = part.Close()
+			totalBytes += n
+			if copyErr != nil || totalBytes > maxRawMultipartParseBytes {
+				out.ok = false
+				out.harvestIncomplete = true
+				return out
+			}
+			out.parts = append(out.parts, rawMultipartPartSummary{
+				name:        fieldName,
+				fileName:    fileName,
+				contentType: partCT,
+				size:        n,
+				isFile:      true,
+			})
+			continue
+		}
+		buf, rErr := io.ReadAll(io.LimitReader(part, maxRawMultipartTextFieldBytes+1))
+		totalBytes += int64(len(buf))
+		if rErr != nil {
+			_ = part.Close()
+			out.ok = false
+			out.harvestIncomplete = true
+			return out
+		}
+		if len(buf) > maxRawMultipartTextFieldBytes {
+			forceFailClosed = true
+			out.harvestIncomplete = true
+			if fieldName != "" {
+				if prefix := truncateValidUTF8Prefix(buf[:maxRawMultipartTextFieldBytes]); prefix != "" {
+					out.parts = append(out.parts, rawMultipartPartSummary{
+						name:        fieldName,
+						value:       prefix,
+						contentType: partCT,
+					})
+				}
+			}
+			rem := int64(maxRawMultipartParseBytes) - totalBytes
+			if rem < 0 {
+				_ = part.Close()
+				out.ok = false
+				return out
+			}
+			n, copyErr := io.Copy(io.Discard, io.LimitReader(part, rem+1))
+			_ = part.Close()
+			totalBytes += n
+			if copyErr != nil || totalBytes > maxRawMultipartParseBytes {
+				out.ok = false
+				return out
+			}
+			continue
+		}
+		_ = part.Close()
+		if totalBytes > maxRawMultipartParseBytes || !utf8.Valid(buf) {
+			forceFailClosed = true
+			out.harvestIncomplete = true
+			if totalBytes > maxRawMultipartParseBytes {
+				return out
+			}
+			continue
+		}
+		out.parts = append(out.parts, rawMultipartPartSummary{
+			name:        fieldName,
+			value:       string(buf),
+			contentType: partCT,
+		})
+	}
+}
+
+func (r *Redactor) harvestMultipartTextSecret(fieldName, val, partCT string) {
+	if r == nil || r.IsOff() || val == "" {
+		return
+	}
+	if isSensitiveOrIdentityFieldName(fieldName, r) {
+		r.TrackSecret(val)
+		return
+	}
+	trimmed := strings.TrimSpace(val)
+	if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)) {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var parsed any
+		if dec.Decode(&parsed) == nil {
+			var visits int
+			r.harvestJSONMapKeySecrets(parsed, false, 0, &visits)
+		}
+	} else if strings.Contains(strings.ToLower(partCT), "application/x-www-form-urlencoded") {
+		harvestDelimitedKVPairs(val, true, func(k string) bool {
+			return isSensitiveOrIdentityFieldName(k, r)
+		}, func(sec string) {
+			r.TrackSecret(sec)
+		})
+	}
+}
+
+var (
+	safeMediaTypeTokenRe                    = regexp.MustCompile(`^[A-Za-z0-9!#$&.+^_-]+/[A-Za-z0-9!#$&.+^_-]+$`)
+	exactMalformedStructPlaceholderRe       = regexp.MustCompile(`^\[redacted malformed (?:json|xml) body: bytes=\d+ sha256=[0-9a-f]{8}\]$`)
+	exactUnparseableMultipartPlaceholderRe  = regexp.MustCompile(`^\[redacted unparseable multipart body: content-type="(?:unknown|[A-Za-z0-9!#$&.+^_-]+/[A-Za-z0-9!#$&.+^_-]+)?" bytes=\d+ sha256=[0-9a-f]{8}\]$`)
+	exactTruncatedBodyPlaceholderRe         = regexp.MustCompile(`^\[redacted truncated body: content-type="(?:unknown|[A-Za-z0-9!#$&.+^_-]+/[A-Za-z0-9!#$&.+^_-]+)?"(?: captured=\d+)? total=\d+ bytes sha256=(?:[0-9a-f]{8}|[0-9a-f]{64})\]$`)
+	exactIncompleteHarvestRespPlaceholderRe = regexp.MustCompile(`^\[redacted response body: incomplete request secret harvest bytes=\d+ sha256=[0-9a-f]{8}\]$`)
+	exactMultipartPayloadPlaceholderRe      = regexp.MustCompile(`^\[REDACTED multipart payload: content-type="(?:unknown|[A-Za-z0-9!#$&.+^_-]+/[A-Za-z0-9!#$&.+^_-]+)?" size=\d+ bytes\]$`)
+	exactBinarySummaryPlaceholderRe         = regexp.MustCompile(`^\[binary body: content-type="(?:unknown|[A-Za-z0-9!#$&.+^_-]+/[A-Za-z0-9!#$&.+^_-]+)?" size=\d+ bytes sha256=(?:[0-9a-f]{8}|[0-9a-f]{64})\]$`)
+	exactJUnitOmittedMultipartPlaceholderRe = regexp.MustCompile(`^\[[a-z0-9!#$&.+^_-]+/[a-z0-9!#$&.+^_-]+; raw payload omitted, size=\d+ bytes\]$`)
+)
+
+func sanitizePlaceholderMediaType(contentType string) string {
+	trimmed := strings.TrimSpace(contentType)
+	if trimmed == "" {
+		return ""
+	}
+	if mediaType, _, err := mime.ParseMediaType(trimmed); err == nil {
+		mt := strings.ToLower(strings.TrimSpace(mediaType))
+		if safeMediaTypeTokenRe.MatchString(mt) {
+			return mt
+		}
+	}
+	base, _, _ := strings.Cut(trimmed, ";")
+	base = strings.ToLower(strings.TrimSpace(base))
+	if safeMediaTypeTokenRe.MatchString(base) {
+		return base
+	}
+	return "unknown"
+}
+
+func isExactFoxRedactedBodyPlaceholder(trimmed string) bool {
+	if trimmed == "" || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return false
+	}
+	return alreadyStrictRe.MatchString(trimmed) ||
+		exactMalformedStructPlaceholderRe.MatchString(trimmed) ||
+		exactUnparseableMultipartPlaceholderRe.MatchString(trimmed) ||
+		exactTruncatedBodyPlaceholderRe.MatchString(trimmed) ||
+		exactIncompleteHarvestRespPlaceholderRe.MatchString(trimmed) ||
+		exactMultipartPayloadPlaceholderRe.MatchString(trimmed) ||
+		exactBinarySummaryPlaceholderRe.MatchString(trimmed)
+}
+
+func startsWithRedactedBracket(s string) bool {
+	return len(s) >= 9 && s[0] == '[' && strings.EqualFold(s[:9], "[redacted") &&
+		(len(s) == 9 || !isUnicodeAlnum(rune(s[9])))
+}
+
+func hasCaseInsensitiveRedactedBracket(s string) bool {
+	for i := 0; i+9 <= len(s); i++ {
+		if s[i] == '[' && strings.EqualFold(s[i:i+9], "[redacted") {
+			if i+9 == len(s) || !isUnicodeAlnum(rune(s[i+9])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// scrubForgedRedactedSpans fails closed on any bracketed "[redacted ...]" or
+// "[REDACTED ...]" span that does not strictly match one of Fox's own fixed
+// placeholder schemas.
+func (r *Redactor) scrubForgedRedactedSpans(s string) string {
+	if r == nil || r.IsOff() || len(s) < 9 || !hasCaseInsensitiveRedactedBracket(s) {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		if i+9 <= len(s) && s[i] == '[' && strings.EqualFold(s[i:i+9], "[redacted") &&
+			(i+9 == len(s) || !isUnicodeAlnum(rune(s[i+9]))) {
+			depth := 1
+			end := i + 9
+			for end < len(s) && depth > 0 {
+				switch s[end] {
+				case '[':
+					depth++
+				case ']':
+					depth--
+				}
+				end++
+			}
+			extraDepth := 0
+			for k := end; k < len(s) && s[k] != '\n' && s[k] != '\r'; k++ {
+				if s[k] == '[' {
+					extraDepth++
+				} else if s[k] == ']' {
+					if extraDepth == 0 {
+						end = k + 1
+					} else {
+						extraDepth--
+					}
+				}
+			}
+			cand := s[i:end]
+			if cand == "[REDACTED]" || isExactFoxRedactedBodyPlaceholder(cand) {
+				out.WriteString(cand)
+			} else {
+				out.WriteString(r.MaskValue(cand))
+			}
+			i = end
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
+// RedactBody sanitizes JSON, form-urlencoded, structured/raw multipart, XML, or free-text HTTP bodies.
 func (r *Redactor) RedactBody(body, contentType string) string {
 	if r.IsOff() || body == "" {
 		return body
 	}
 	trimmed := strings.TrimSpace(body)
+	if trimmed == "[REDACTED]" || isExactFoxRedactedBodyPlaceholder(trimmed) {
+		return body
+	}
+	out := r.redactBodyInner(body, trimmed, contentType)
+	if startsWithRedactedBracket(trimmed) {
+		outTrim := strings.TrimSpace(out)
+		if outTrim != "[REDACTED]" && !isExactFoxRedactedBodyPlaceholder(outTrim) && !isFoxMultipartSummaryBody(outTrim) {
+			return r.MaskValue(trimmed)
+		}
+	}
+	return out
+}
+
+func (r *Redactor) redactBodyInner(body, trimmed, contentType string) string {
 	ctLower := strings.ToLower(contentType)
 	if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)) {
 		dec := json.NewDecoder(strings.NewReader(trimmed))
 		dec.UseNumber()
 		var parsed any
 		if err := dec.Decode(&parsed); err == nil {
+			var visits int
+			r.harvestJSONMapKeySecrets(parsed, false, 0, &visits)
 			redacted := r.redactAny("", parsed)
 			var buf bytes.Buffer
 			enc := json.NewEncoder(&buf)
@@ -1238,15 +2663,23 @@ func (r *Redactor) RedactBody(body, contentType string) string {
 			}
 		}
 	}
-	if strings.Contains(ctLower, "multipart/form-data") || strings.HasPrefix(trimmed, "-- field \"") {
+	if isFoxMultipartSummaryBody(trimmed) {
 		return r.redactMultipartSummaryBody(body)
 	}
+	if isMultipartContentType(contentType) || looksLikeRawMultipartPayload(ctLower, []byte(trimmed)) || looksLikeRawMultipartBody(trimmed) {
+		return r.redactRawMultipartBody(body, contentType)
+	}
 	if strings.Contains(ctLower, "application/x-www-form-urlencoded") {
+		harvestDelimitedKVPairs(body, true, func(k string) bool {
+			return isSensitiveOrIdentityFieldName(k, r)
+		}, func(sec string) {
+			r.TrackSecret(sec)
+		})
 		if vals, err := url.ParseQuery(body); err == nil && len(vals) > 0 && !strings.Contains(body, ";") {
 			if out, changed := r.redactDelimitedQuery(body); changed {
 				return out
 			}
-			return r.ScrubText(body)
+			return r.scrubDiagnosticText(body)
 		}
 		if out, changed := r.redactDelimitedQuery(body); changed {
 			return out
@@ -1255,13 +2688,159 @@ func (r *Redactor) RedactBody(body, contentType string) string {
 	if strings.Contains(ctLower, "xml") || (strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">")) {
 		return r.redactXMLTags(body)
 	}
-	return r.ScrubText(body)
+	if strings.HasPrefix(trimmed, "<") {
+		return r.redactXMLTags(body)
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") || strings.Contains(ctLower, "json") {
+		return r.redactMalformedJSONBody(body)
+	}
+	return r.scrubDiagnosticText(body)
 }
 
 var (
-	multipartSummaryFieldRe = regexp.MustCompile(`(?m)^(-- field ")([^"]+)": "(.*)"$`)
-	xmlSimpleLeafRe         = regexp.MustCompile(`<([A-Za-z0-9_.:-]+)>([^<]+)</([A-Za-z0-9_.:-]+)>`)
+	multipartSummaryFieldRe  = regexp.MustCompile(`(?m)^(-- field ")((?:[^"\\]|\\.)*)": "(.*)"$`)
+	multipartSummaryFileLead = regexp.MustCompile(`^(\s*-- file\s+)"((?:[^"\\]|\\.)*)"(:.*)$`)
+	multipartSummaryFileName = regexp.MustCompile(`filename="((?:[^"\\]|\\.)*)"`)
+	multipartSummarySourceRe = regexp.MustCompile(`\(source=([^)\r\n]+)\)`)
+	malformedJSONStringKVRe  = regexp.MustCompile(`"((?:[^"\\]|\\.)+)"(\s*:\s*)"((?:[^"\\]|\\.)*)"`)
+	malformedJSONScalarKVRe  = regexp.MustCompile(`"((?:[^"\\]|\\.)+)"(\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false)`)
+	malformedJSONKeyColonRe  = regexp.MustCompile(`"((?:[^"\\]|\\.)+)"\s*:\s*`)
+	xmlTagOrAttrIdentRe      = regexp.MustCompile(`(?:<\s*[/?!]?\s*([A-Za-z_][A-Za-z0-9_.:-]*)|([A-Za-z_][A-Za-z0-9_.:-]*)\s*=)`)
 )
+
+func isCrossPlatformAbsPath(p string) bool {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
+		return true
+	}
+	if len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' {
+		return true
+	}
+	return false
+}
+
+func extractSafeBaseFileName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, "//") {
+		norm := strings.Trim(strings.ReplaceAll(s, `\`, "/"), "/")
+		if norm == "" {
+			return ""
+		}
+		parts := strings.Split(norm, "/")
+		if len(parts) <= 2 {
+			return ""
+		}
+		s = parts[len(parts)-1]
+	} else {
+		if len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' {
+			s = s[2:]
+		}
+		s = strings.TrimRight(s, `/\`)
+		if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+			s = s[idx+1:]
+		}
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || s == "." || s == ".." {
+		return ""
+	}
+	return s
+}
+
+func safeReportUploadFileName(fileName, filePath string) string {
+	if base := extractSafeBaseFileName(fileName); base != "" {
+		return base
+	}
+	if base := extractSafeBaseFileName(filePath); base != "" {
+		return base
+	}
+	return "file"
+}
+
+func (r *Redactor) redactStructuredFileName(name string) string {
+	if r == nil || r.IsOff() || name == "" {
+		return name
+	}
+	out := r.scrubDiagnosticText(name)
+	short := r.collectShortStructuredSecrets()
+	if len(short) == 0 {
+		return out
+	}
+	for _, tok := range short {
+		if !strings.Contains(out, tok) {
+			continue
+		}
+		masked := r.MaskValue(tok)
+		spans := findDiagnosticProtectedSpans(out)
+		if len(spans) == 0 {
+			out = replaceShortTokenWithBoundaries(out, tok, masked, false)
+			continue
+		}
+		var sb strings.Builder
+		last := 0
+		for _, sp := range spans {
+			if sp.start > last {
+				sb.WriteString(replaceShortTokenWithBoundaries(out[last:sp.start], tok, masked, false))
+			}
+			sb.WriteString(out[sp.start:sp.end])
+			last = sp.end
+		}
+		if last < len(out) {
+			sb.WriteString(replaceShortTokenWithBoundaries(out[last:], tok, masked, false))
+		}
+		out = sb.String()
+	}
+	return out
+}
+
+func (r *Redactor) sanitizeFoxMultipartSummaryFileLines(body string) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		mLead := multipartSummaryFileLead.FindStringSubmatch(line)
+		if len(mLead) != 4 {
+			continue
+		}
+		fieldName := mLead[2]
+		if unq, err := strconv.Unquote(`"` + fieldName + `"`); err == nil {
+			fieldName = unq
+		}
+		rest := mLead[3]
+		rest = multipartSummaryFileName.ReplaceAllStringFunc(rest, func(seg string) string {
+			m := multipartSummaryFileName.FindStringSubmatch(seg)
+			if len(m) != 2 {
+				return seg
+			}
+			rawName := m[1]
+			if unq, err := strconv.Unquote(`"` + rawName + `"`); err == nil {
+				rawName = unq
+			}
+			baseName := safeReportUploadFileName(rawName, "")
+			return fmt.Sprintf("filename=%q", r.redactStructuredFileName(baseName))
+		})
+		rest = multipartSummarySourceRe.ReplaceAllStringFunc(rest, func(seg string) string {
+			m := multipartSummarySourceRe.FindStringSubmatch(seg)
+			if len(m) != 2 {
+				return seg
+			}
+			src := strings.TrimSpace(m[1])
+			if src != "in-memory" {
+				if isCrossPlatformAbsPath(src) {
+					src = safeReportUploadFileName("", src)
+				}
+				src = r.redactStructuredFileName(src)
+			}
+			return "(source=" + src + ")"
+		})
+		lines[i] = fmt.Sprintf("%s%q%s", mLead[1], r.redactMapKey(fieldName), rest)
+	}
+	return strings.Join(lines, "\n")
+}
 
 func (r *Redactor) redactMultipartSummaryBody(body string) string {
 	out := multipartSummaryFieldRe.ReplaceAllStringFunc(body, func(line string) string {
@@ -1270,34 +2849,726 @@ func (r *Redactor) redactMultipartSummaryBody(body string) string {
 			return line
 		}
 		fieldName := m[2]
+		if unq, err := strconv.Unquote(`"` + fieldName + `"`); err == nil {
+			fieldName = unq
+		}
 		rawVal := m[3]
 		if unq, err := strconv.Unquote(`"` + rawVal + `"`); err == nil {
 			rawVal = unq
 		}
-		if r.IsSensitiveKey(fieldName) {
-			return fmt.Sprintf(`-- field %q: %q`, fieldName, r.MaskValue(rawVal))
+		r.harvestMultipartTextSecret(fieldName, rawVal, "")
+		safeName := r.redactMapKey(fieldName)
+		if isSensitiveOrIdentityFieldName(fieldName, r) {
+			return fmt.Sprintf(`-- field %q: %q`, safeName, r.MaskValue(rawVal))
 		}
-		return fmt.Sprintf(`-- field %q: %q`, fieldName, r.ScrubText(rawVal))
+		if t := strings.TrimSpace(rawVal); (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) && json.Valid([]byte(t)) {
+			return fmt.Sprintf(`-- field %q: %q`, safeName, r.RedactBody(rawVal, "application/json"))
+		}
+		return fmt.Sprintf(`-- field %q: %q`, safeName, r.scrubDiagnosticText(rawVal))
 	})
-	return r.ScrubText(out)
+	out = r.sanitizeFoxMultipartSummaryFileLines(out)
+	return r.scrubDiagnosticText(out)
+}
+
+func (r *Redactor) redactMalformedJSONBody(body string) string {
+	out := malformedJSONStringKVRe.ReplaceAllStringFunc(body, func(seg string) string {
+		m := malformedJSONStringKVRe.FindStringSubmatch(seg)
+		if len(m) != 4 {
+			return seg
+		}
+		rawKey := m[1]
+		if unqK, err := strconv.Unquote(`"` + rawKey + `"`); err == nil {
+			rawKey = unqK
+		}
+		rawVal := m[3]
+		if unqV, err := strconv.Unquote(`"` + rawVal + `"`); err == nil {
+			rawVal = unqV
+		}
+		safeKey := r.redactMapKey(rawKey)
+		keyQuoted, _ := json.Marshal(safeKey)
+		if isSensitiveOrIdentityFieldName(rawKey, r) || r.isExactCredential(rawVal) {
+			r.TrackSecret(rawVal)
+			masked := r.MaskValue(rawVal)
+			valQuoted, _ := json.Marshal(masked)
+			return string(keyQuoted) + m[2] + string(valQuoted)
+		}
+		cleanVal := r.scrubDiagnosticText(rawVal)
+		valQuoted, _ := json.Marshal(cleanVal)
+		return string(keyQuoted) + m[2] + string(valQuoted)
+	})
+
+	out = malformedJSONScalarKVRe.ReplaceAllStringFunc(out, func(seg string) string {
+		m := malformedJSONScalarKVRe.FindStringSubmatch(seg)
+		if len(m) != 4 {
+			return seg
+		}
+		rawKey := m[1]
+		if unqK, err := strconv.Unquote(`"` + rawKey + `"`); err == nil {
+			rawKey = unqK
+		}
+		rawScalar := m[3]
+		safeKey := r.redactMapKey(rawKey)
+		keyQuoted, _ := json.Marshal(safeKey)
+		if isSensitiveOrIdentityFieldName(rawKey, r) || r.isExactCredential(rawScalar) {
+			r.TrackMapKeySecret(rawScalar)
+			masked := r.MaskValue(rawScalar)
+			valQuoted, _ := json.Marshal(masked)
+			return string(keyQuoted) + m[2] + string(valQuoted)
+		}
+		return string(keyQuoted) + m[2] + rawScalar
+	})
+	// Fail closed if any sensitive key precedes an array '[', nested object '{',
+	// unclosed string '"...', or truncated non-null token in malformed JSON.
+	for _, loc := range malformedJSONKeyColonRe.FindAllStringSubmatchIndex(out, -1) {
+		if len(loc) < 4 {
+			continue
+		}
+		rawKey := out[loc[2]:loc[3]]
+		if unqK, err := strconv.Unquote(`"` + rawKey + `"`); err == nil {
+			rawKey = unqK
+		}
+		if !isSensitiveOrIdentityFieldName(rawKey, r) {
+			continue
+		}
+		valPos := loc[1]
+		if valPos >= len(out) {
+			return fmt.Sprintf("[redacted malformed json body: bytes=%d sha256=%s]", len(body), shortSHA256Hex8(body))
+		}
+		switch out[valPos] {
+		case '[', '{':
+			return fmt.Sprintf("[redacted malformed json body: bytes=%d sha256=%s]", len(body), shortSHA256Hex8(body))
+		case '"':
+			closed := false
+			for p := valPos + 1; p < len(out); p++ {
+				if out[p] == '\\' {
+					p++
+					continue
+				}
+				if out[p] == '"' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return fmt.Sprintf("[redacted malformed json body: bytes=%d sha256=%s]", len(body), shortSHA256Hex8(body))
+			}
+		default:
+			if !strings.HasPrefix(out[valPos:], "null") {
+				return fmt.Sprintf("[redacted malformed json body: bytes=%d sha256=%s]", len(body), shortSHA256Hex8(body))
+			}
+		}
+	}
+	return r.scrubDiagnosticText(out)
+}
+
+func (r *Redactor) redactRawMultipartBody(body, contentType string) string {
+	parsed := parseRawMultipartBounded([]byte(body), contentType)
+	for _, p := range parsed.parts {
+		if !p.isFile {
+			r.harvestMultipartTextSecret(p.name, p.value, p.contentType)
+		}
+	}
+	if parsed.harvestIncomplete {
+		r.markHarvestIncomplete()
+	}
+	return fmt.Sprintf("[REDACTED multipart payload: content-type=%q size=%d bytes]", extractSafeMultipartMediaType(contentType), len(body))
+}
+
+const (
+	maxXMLRedactBytes  = 4 << 20
+	maxXMLRedactDepth  = 128
+	maxXMLRedactTokens = 100000
+)
+
+func xmlLocalIdent(name string) string {
+	if idx := strings.LastIndexByte(name, ':'); idx >= 0 {
+		return name[idx+1:]
+	}
+	return name
+}
+
+func xmlContainsAnySensitiveIdentifier(raw string, r *Redactor) bool {
+	window := raw
+	if len(window) > maxXMLRedactBytes {
+		window = window[:maxXMLRedactBytes]
+	}
+	idx := 0
+	for idx < len(window) {
+		lt := strings.IndexByte(window[idx:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := idx + lt
+		gt := strings.IndexByte(window[tagStart:], '>')
+		var chunk string
+		if gt < 0 {
+			chunk = window[tagStart:]
+			idx = len(window)
+		} else {
+			chunk = window[tagStart : tagStart+gt+1]
+			idx = tagStart + gt + 1
+		}
+		for _, m := range xmlTagOrAttrIdentRe.FindAllStringSubmatch(chunk, -1) {
+			ident := m[1]
+			if ident == "" {
+				ident = m[2]
+			}
+			if ident != "" && isSensitiveOrIdentityFieldName(xmlLocalIdent(ident), r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func xmlEscapeCharData(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func xmlEscapeAttrValue(s string, quote byte) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '"':
+			if quote == '"' {
+				b.WriteString("&quot;")
+			} else {
+				b.WriteByte('"')
+			}
+		case '\'':
+			if quote == '\'' {
+				b.WriteString("&apos;")
+			} else {
+				b.WriteByte('\'')
+			}
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func (r *Redactor) rewriteXMLOpenTagAttrs(rawSlice string, elemSens bool, attrs []xml.Attr) (string, bool) {
+	if len(attrs) == 0 {
+		return rawSlice, false
+	}
+	lt := strings.IndexByte(rawSlice, '<')
+	if lt < 0 {
+		return rawSlice, false
+	}
+	var out strings.Builder
+	out.Grow(len(rawSlice))
+	out.WriteString(rawSlice[:lt])
+	openTag := rawSlice[lt:]
+	n := len(openTag)
+	i := 1
+	for i < n && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '/' && openTag[i] != '>' {
+		i++
+	}
+	out.WriteString(openTag[:i])
+	changed := false
+	attrIdx := 0
+	for i < n {
+		wsStart := i
+		for i < n && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		out.WriteString(openTag[wsStart:i])
+		if i >= n || openTag[i] == '>' || (openTag[i] == '/' && i+1 < n && openTag[i+1] == '>') {
+			out.WriteString(openTag[i:])
+			break
+		}
+		nameStart := i
+		for i < n && openTag[i] != '=' && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '>' && openTag[i] != '/' {
+			i++
+		}
+		attrRawName := openTag[nameStart:i]
+		out.WriteString(attrRawName)
+		eqWSStart := i
+		for i < n && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		if i >= n || openTag[i] != '=' {
+			out.WriteString(openTag[eqWSStart:i])
+			continue
+		}
+		i++
+		for i < n && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		out.WriteString(openTag[eqWSStart:i])
+		if i >= n || (openTag[i] != '"' && openTag[i] != '\'') {
+			out.WriteString(openTag[i:])
+			break
+		}
+		quote := openTag[i]
+		out.WriteByte(quote)
+		i++
+		valEndRel := strings.IndexByte(openTag[i:], quote)
+		if valEndRel < 0 {
+			out.WriteString(openTag[i:])
+			break
+		}
+		rawAttrVal := openTag[i : i+valEndRel]
+		decodedVal := rawAttrVal
+		attrLocal := xmlLocalIdent(attrRawName)
+		if attrIdx < len(attrs) {
+			decodedVal = attrs[attrIdx].Value
+			attrLocal = xmlLocalIdent(attrs[attrIdx].Name.Local)
+		}
+		attrIdx++
+		newVal := decodedVal
+		if elemSens || r.IsSensitiveKey(attrLocal) || r.isExactCredential(decodedVal) || r.isExactNonTrivialMapKeySecret(decodedVal) {
+			if decodedVal != "" {
+				newVal = r.MaskValue(decodedVal)
+			}
+		} else if IsURLHeaderName(attrLocal) || strings.Contains(decodedVal, "://") {
+			newVal = r.scrubURLsInText(decodedVal)
+		} else {
+			newVal = r.scrubDiagnosticText(decodedVal)
+		}
+		if newVal != decodedVal {
+			out.WriteString(xmlEscapeAttrValue(newVal, quote))
+			changed = true
+		} else {
+			out.WriteString(rawAttrVal)
+		}
+		out.WriteByte(quote)
+		i += valEndRel + 1
+	}
+	if !changed {
+		return rawSlice, false
+	}
+	return out.String(), true
+}
+
+func splitLeadingTrailingSpace(s string) (lead, core, trail string) {
+	trimmedLeft := strings.TrimLeftFunc(s, unicode.IsSpace)
+	if trimmedLeft == "" {
+		return s, "", ""
+	}
+	leadLen := len(s) - len(trimmedLeft)
+	core = strings.TrimRightFunc(trimmedLeft, unicode.IsSpace)
+	return s[:leadLen], core, trimmedLeft[len(core):]
+}
+
+func isXMLGenericValueChildTag(local string) bool {
+	switch strings.ToLower(strings.TrimSpace(local)) {
+	case "item", "items", "value", "values", "val", "entry", "entries", "element", "elem", "string", "str", "raw", "text", "data":
+		return true
+	default:
+		return false
+	}
+}
+
+func isXMLAuthWrapperOnlyTag(local string, r *Redactor) bool {
+	toks := splitIdentifierTokens(local)
+	if len(toks) == 0 {
+		return false
+	}
+	var withoutAuth []string
+	sawAuth := false
+	for _, tk := range toks {
+		if tk == "auth" {
+			sawAuth = true
+			continue
+		}
+		withoutAuth = append(withoutAuth, tk)
+	}
+	if !sawAuth {
+		return false
+	}
+	if len(withoutAuth) == 0 {
+		return true
+	}
+	return !r.IsSensitiveKey(strings.Join(withoutAuth, "_"))
 }
 
 func (r *Redactor) redactXMLTags(body string) string {
-	out := xmlSimpleLeafRe.ReplaceAllStringFunc(body, func(seg string) string {
-		m := xmlSimpleLeafRe.FindStringSubmatch(seg)
-		if len(m) != 4 || m[1] != m[3] {
-			return seg
+	if len(body) > maxXMLRedactBytes {
+		if xmlContainsAnySensitiveIdentifier(body, r) {
+			return fmt.Sprintf("[redacted malformed xml body: bytes=%d sha256=%s]", len(body), shortSHA256Hex8(body))
 		}
-		tag := m[1]
-		if idx := strings.LastIndexByte(tag, ':'); idx >= 0 {
-			tag = tag[idx+1:]
+		return r.scrubDiagnosticText(body)
+	}
+
+	type xmlElemFrame struct {
+		space       string
+		local       string
+		directSens  bool
+		subtreeSens bool
+		identOnly   bool
+		authWrapper bool
+	}
+	type xmlByteSpanEdit struct {
+		start int
+		end   int
+		repl  string
+	}
+
+	dec := xml.NewDecoder(strings.NewReader(body))
+	dec.Strict = true
+	dec.Entity = xml.HTMLEntity
+
+	var stack []xmlElemFrame
+	var edits []xmlByteSpanEdit
+	subtreeSensDepth := 0
+	sawSensitive := false
+	sawElement := false
+	parseFailed := false
+	tokenCount := 0
+
+	currentCharSens := func() (mask bool, harvestIdent bool) {
+		if subtreeSensDepth > 0 {
+			return true, false
 		}
-		if r.IsSensitiveKey(tag) {
-			return "<" + m[1] + ">" + r.MaskValue(strings.TrimSpace(m[2])) + "</" + m[3] + ">"
+		if len(stack) > 0 {
+			top := stack[len(stack)-1]
+			if top.directSens {
+				return true, false
+			}
+			if top.identOnly {
+				return false, true
+			}
 		}
-		return seg
-	})
-	return r.ScrubText(out)
+		return false, false
+	}
+
+	inCharRun := false
+	charRunStart := 0
+	charRunEnd := 0
+	charRunSens := false
+	charRunIdent := false
+	var charRunBuf strings.Builder
+
+	flushCharRun := func() {
+		if !inCharRun {
+			return
+		}
+		rawText := charRunBuf.String()
+		inCharRun = false
+		charRunBuf.Reset()
+		lead, core, trail := splitLeadingTrailingSpace(rawText)
+		if core == "" {
+			return
+		}
+		if charRunSens {
+			r.TrackSecret(core)
+			masked := r.MaskValue(core)
+			edits = append(edits, xmlByteSpanEdit{
+				start: charRunStart,
+				end:   charRunEnd,
+				repl:  lead + xmlEscapeCharData(masked) + trail,
+			})
+			return
+		}
+		if charRunIdent {
+			r.TrackMapKeySecret(core)
+		}
+		if strings.Contains(rawText, "://") && (strings.Contains(rawText, "?") || strings.Contains(rawText, "#") || strings.Contains(rawText, "@")) {
+			HarvestURLStringSecrets(core, false, func(k string) bool {
+				return isSensitiveOrIdentityFieldName(k, r)
+			}, func(sec string) {
+				r.TrackSecret(sec)
+			})
+		}
+		clean := r.scrubDiagnosticText(rawText)
+		if clean != rawText {
+			edits = append(edits, xmlByteSpanEdit{
+				start: charRunStart,
+				end:   charRunEnd,
+				repl:  xmlEscapeCharData(clean),
+			})
+		}
+	}
+
+	for {
+		tokenCount++
+		if tokenCount > maxXMLRedactTokens {
+			parseFailed = true
+			break
+		}
+		before := int(dec.InputOffset())
+		tok, err := dec.RawToken()
+		after := int(dec.InputOffset())
+		if errors.Is(err, io.EOF) {
+			flushCharRun()
+			if len(stack) != 0 || !sawElement {
+				parseFailed = true
+			}
+			break
+		}
+		if err != nil {
+			if inCharRun && charRunSens {
+				if _, core, _ := splitLeadingTrailingSpace(charRunBuf.String()); core != "" && utf8.ValidString(core) {
+					r.TrackSecret(core)
+				}
+				inCharRun = false
+				charRunBuf.Reset()
+			}
+			parseFailed = true
+			break
+		}
+
+		switch t := tok.(type) {
+		case xml.CharData:
+			if !inCharRun {
+				inCharRun = true
+				charRunStart = before
+				charRunEnd = after
+				charRunSens, charRunIdent = currentCharSens()
+			} else {
+				charRunEnd = after
+			}
+			charRunBuf.Write(t)
+		case xml.StartElement:
+			flushCharRun()
+			sawElement = true
+			if len(stack)+1 > maxXMLRedactDepth {
+				parseFailed = true
+				break
+			}
+			local := xmlLocalIdent(t.Name.Local)
+			elemKeySens := r.IsSensitiveKey(local)
+			authWrap := elemKeySens && isXMLAuthWrapperOnlyTag(local, r)
+			parentAuthWrap := len(stack) > 0 && stack[len(stack)-1].authWrapper
+			directSens := elemKeySens || (parentAuthWrap && isXMLGenericValueChildTag(local))
+			propSubtree := (elemKeySens && !authWrap) || (parentAuthWrap && isXMLGenericValueChildTag(local))
+			identOnly := !directSens && IsIdentityFieldName(local)
+			if directSens || identOnly {
+				sawSensitive = true
+			}
+			attrForceElemSens := propSubtree || (directSens && !authWrap)
+			if len(t.Attr) > 0 {
+				for _, attr := range t.Attr {
+					aLocal := xmlLocalIdent(attr.Name.Local)
+					if attrForceElemSens || r.IsSensitiveKey(aLocal) {
+						sawSensitive = true
+						if strings.TrimSpace(attr.Value) != "" {
+							r.TrackSecret(attr.Value)
+						}
+					} else if IsIdentityFieldName(aLocal) {
+						sawSensitive = true
+						if strings.TrimSpace(attr.Value) != "" {
+							r.TrackMapKeySecret(attr.Value)
+						}
+					} else if IsURLHeaderName(aLocal) || strings.Contains(attr.Value, "://") {
+						HarvestURLStringSecrets(attr.Value, false, func(k string) bool {
+							return isSensitiveOrIdentityFieldName(k, r)
+						}, func(sec string) {
+							r.TrackSecret(sec)
+						})
+					}
+				}
+				if rewritten, ok := r.rewriteXMLOpenTagAttrs(body[before:after], attrForceElemSens, t.Attr); ok {
+					edits = append(edits, xmlByteSpanEdit{start: before, end: after, repl: rewritten})
+				}
+			}
+			stack = append(stack, xmlElemFrame{
+				space:       t.Name.Space,
+				local:       t.Name.Local,
+				directSens:  directSens,
+				subtreeSens: propSubtree,
+				identOnly:   identOnly,
+				authWrapper: authWrap,
+			})
+			if propSubtree {
+				subtreeSensDepth++
+			}
+		case xml.EndElement:
+			flushCharRun()
+			if len(stack) == 0 {
+				parseFailed = true
+				break
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if top.space != t.Name.Space || top.local != t.Name.Local {
+				parseFailed = true
+				break
+			}
+			if top.subtreeSens {
+				subtreeSensDepth--
+			}
+		case xml.Comment:
+			flushCharRun()
+			origC := string(t)
+			cSens, _ := currentCharSens()
+			spanStart := before
+			if lt := strings.IndexByte(body[before:after], '<'); lt > 0 {
+				spanStart = before + lt
+			}
+			if cSens {
+				if trimmedC := strings.TrimSpace(origC); trimmedC != "" {
+					r.TrackSecret(trimmedC)
+					masked := strings.ReplaceAll(r.MaskValue(trimmedC), "--", "- -")
+					edits = append(edits, xmlByteSpanEdit{start: spanStart, end: after, repl: "<!--" + masked + "-->"})
+				}
+			} else if cleanC := r.scrubDiagnosticText(origC); cleanC != origC {
+				edits = append(edits, xmlByteSpanEdit{start: spanStart, end: after, repl: "<!--" + strings.ReplaceAll(cleanC, "--", "- -") + "-->"})
+			}
+		case xml.ProcInst:
+			flushCharRun()
+			cSens, cIdent := currentCharSens()
+			instRaw := string(t.Inst)
+			instTrim := strings.TrimSpace(instRaw)
+			targetTrim := strings.TrimSpace(t.Target)
+			isRootXMLDecl := len(stack) == 0 && strings.EqualFold(targetTrim, "xml")
+			spanStart := before
+			if lt := strings.IndexByte(body[before:after], '<'); lt > 0 {
+				spanStart = before + lt
+			}
+			if cSens {
+				if instTrim != "" {
+					r.TrackSecret(instTrim)
+				}
+				if targetTrim != "" && !strings.EqualFold(targetTrim, "xml") {
+					if instTrim == "" {
+						r.TrackSecret(targetTrim)
+					} else {
+						r.TrackMapKeySecret(targetTrim)
+					}
+				}
+				combined := strings.TrimSpace(targetTrim + " " + instTrim)
+				masked := xmlEscapeCharData(r.MaskValue(nonEmptyOr(combined, "pi")))
+				edits = append(edits, xmlByteSpanEdit{start: spanStart, end: after, repl: masked})
+			} else if cIdent && instTrim != "" {
+				r.TrackMapKeySecret(instTrim)
+			} else if !isRootXMLDecl {
+				if clean := r.scrubDiagnosticText(instRaw); clean != instRaw {
+					safeClean := strings.ReplaceAll(clean, "?>", "? >")
+					edits = append(edits, xmlByteSpanEdit{start: spanStart, end: after, repl: "<?" + t.Target + " " + safeClean + "?>"})
+				}
+			}
+		case xml.Directive:
+			flushCharRun()
+			cSens, cIdent := currentCharSens()
+			dirRaw := string(t)
+			dirTrim := strings.TrimSpace(dirRaw)
+			spanStart := before
+			if lt := strings.IndexByte(body[before:after], '<'); lt > 0 {
+				spanStart = before + lt
+			}
+			if cSens {
+				if dirTrim != "" {
+					r.TrackSecret(dirTrim)
+					for _, tok := range strings.Fields(dirTrim) {
+						tok = strings.Trim(tok, `"'`)
+						if tok != "" && !strings.EqualFold(tok, "NOTATION") && !strings.EqualFold(tok, "ENTITY") &&
+							!strings.EqualFold(tok, "SYSTEM") && !strings.EqualFold(tok, "PUBLIC") && !strings.EqualFold(tok, "DOCTYPE") {
+							r.TrackMapKeySecret(tok)
+						}
+					}
+				}
+				masked := xmlEscapeCharData(r.MaskValue(nonEmptyOr(dirTrim, "directive")))
+				edits = append(edits, xmlByteSpanEdit{start: spanStart, end: after, repl: masked})
+			} else {
+				if cIdent && dirTrim != "" {
+					r.TrackMapKeySecret(dirTrim)
+				}
+				if clean := r.scrubDiagnosticText(dirRaw); clean != dirRaw {
+					safeClean := strings.ReplaceAll(strings.ReplaceAll(clean, "<", "&lt;"), ">", "&gt;")
+					edits = append(edits, xmlByteSpanEdit{start: spanStart, end: after, repl: "<!--" + strings.ReplaceAll(safeClean, "--", "- -") + "-->"})
+				}
+			}
+		default:
+			flushCharRun()
+		}
+		if parseFailed {
+			break
+		}
+	}
+
+	cSensNow, _ := currentCharSens()
+	if parseFailed {
+		if sawSensitive || cSensNow || xmlContainsAnySensitiveIdentifier(body, r) {
+			return fmt.Sprintf("[redacted malformed xml body: bytes=%d sha256=%s]", len(body), shortSHA256Hex8(body))
+		}
+		return r.scrubDiagnosticText(body)
+	}
+	if len(edits) == 0 {
+		return r.scrubDiagnosticText(body)
+	}
+	var out strings.Builder
+	out.Grow(len(body) + len(edits)*24)
+	cursor := 0
+	for _, ed := range edits {
+		if ed.start < cursor || ed.end < ed.start || ed.end > len(body) {
+			continue
+		}
+		out.WriteString(body[cursor:ed.start])
+		out.WriteString(ed.repl)
+		cursor = ed.end
+	}
+	out.WriteString(body[cursor:])
+	return r.scrubDiagnosticText(out.String())
+}
+
+func (r *Redactor) harvestJSONMapKeySecrets(v any, inheritedSens bool, depth int, visits *int) {
+	if r == nil || r.IsOff() || v == nil || depth > 68 {
+		return
+	}
+	*visits++
+	if *visits > maxSchemaVisitOps {
+		return
+	}
+	switch val := v.(type) {
+	case string:
+		if inheritedSens && strings.TrimSpace(val) != "" {
+			r.TrackSecret(val)
+		} else if strings.Contains(val, "://") && (strings.Contains(val, "?") || strings.Contains(val, "#") || strings.Contains(val, "@")) {
+			HarvestURLStringSecrets(val, false, func(k string) bool {
+				return isSensitiveOrIdentityFieldName(k, r)
+			}, func(sec string) {
+				r.TrackSecret(sec)
+			})
+		}
+	case json.Number:
+		if inheritedSens {
+			r.TrackMapKeySecret(val.String())
+		}
+	case map[string]any:
+		for k, child := range val {
+			childSens := inheritedSens || isSensitiveOrIdentityFieldName(k, r)
+			r.harvestJSONMapKeySecrets(child, childSens, depth+1, visits)
+		}
+	case []any:
+		for _, elem := range val {
+			r.harvestJSONMapKeySecrets(elem, inheritedSens, depth+1, visits)
+		}
+	}
+}
+
+func (r *Redactor) redactMapKey(k string) string {
+	if r.IsOff() || k == "" {
+		return k
+	}
+	trimmed := strings.TrimSpace(k)
+	if r.isExactCredential(k) || r.matchesMapKeySecret(k) || credPrefixKeyRe.MatchString(trimmed) || jwtPrefixKeyRe.MatchString(trimmed) {
+		return r.MaskValue(k)
+	}
+	return r.ScrubText(k)
 }
 
 func (r *Redactor) redactAny(key string, val any) any {
@@ -1310,7 +3581,10 @@ func (r *Redactor) redactAny(key string, val any) any {
 		if sensKey || r.isExactCredential(v) {
 			return r.MaskValue(v)
 		}
-		return r.ScrubText(v)
+		if strings.Contains(v, "://") {
+			return r.scrubForgedRedactedSpans(r.scrubURLsInText(v))
+		}
+		return r.scrubForgedRedactedSpans(r.ScrubText(v))
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, item := range v {
@@ -1318,16 +3592,19 @@ func (r *Redactor) redactAny(key string, val any) any {
 			if sensKey && !r.IsSensitiveKey(k) {
 				childKey = key
 			}
-			out[k] = r.redactAny(childKey, item)
+			out[r.redactMapKey(k)] = r.redactAny(childKey, item)
 		}
 		return out
 	case map[string]string:
 		out := make(map[string]string, len(v))
 		for k, item := range v {
+			safeK := r.redactMapKey(k)
 			if sensKey || r.IsSensitiveKey(k) {
-				out[k] = r.MaskValue(item)
+				out[safeK] = r.MaskValue(item)
+			} else if strings.Contains(item, "://") {
+				out[safeK] = r.scrubURLsInText(item)
 			} else {
-				out[k] = r.ScrubText(item)
+				out[safeK] = r.ScrubText(item)
 			}
 		}
 		return out
@@ -1346,6 +3623,8 @@ func (r *Redactor) redactAny(key string, val any) any {
 		for i, item := range v {
 			if sensKey {
 				out[i] = r.MaskValue(item)
+			} else if strings.Contains(item, "://") {
+				out[i] = r.scrubURLsInText(item)
 			} else {
 				out[i] = r.ScrubText(item)
 			}
@@ -1389,21 +3668,69 @@ func (r *Redactor) harvestCaseSecrets(c *CaseReport) {
 	}
 }
 
+func (r *Redactor) harvestMultipartCurlSecrets(items []string) {
+	if r == nil || r.IsOff() || len(items) == 0 {
+		return
+	}
+	for _, item := range items {
+		k, v, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		if isSensitiveOrIdentityFieldName(k, r) {
+			if v != "" && !isAlreadyMaskedLiteral(v) {
+				r.TrackSecret(v)
+			}
+			continue
+		}
+		if strings.HasPrefix(v, "@") {
+			continue
+		}
+		r.harvestMultipartTextSecret(k, v, "")
+	}
+}
+
 func (r *Redactor) harvestStepSecrets(st *StepReport) {
 	if r.IsOff() || st == nil {
 		return
 	}
+	for i := range st.LoopExchanges {
+		lx := &st.LoopExchanges[i]
+		r.harvestStepSecrets(&StepReport{
+			Attempts:  lx.Attempts,
+			Redirects: lx.Redirects,
+			Request:   lx.Request,
+			Response:  lx.Response,
+		})
+	}
 	if st.Request != nil {
+		HarvestURLStringSecrets(st.Request.URL, false, func(k string) bool {
+			return isSensitiveOrIdentityFieldName(k, r)
+		}, func(sec string) {
+			r.TrackSecret(sec)
+		})
 		for k, v := range st.Request.Headers {
 			r.trackHeaderSecret(k, v)
 		}
 		for _, mf := range st.Request.MultipartFields {
-			if !mf.IsFile && r.IsSensitiveKey(mf.Name) {
-				r.TrackSecret(mf.Value)
+			if !mf.IsFile {
+				r.harvestMultipartTextSecret(mf.Name, mf.Value, mf.ContentType)
 			}
+		}
+		if len(st.Request.MultipartFields) == 0 && len(st.Request.MultipartCurl) > 0 {
+			r.harvestMultipartCurlSecrets(st.Request.MultipartCurl)
 		}
 		ct := headerValueCI(st.Request.Headers, "Content-Type")
 		_ = r.RedactBody(st.Request.Body, ct)
+	}
+	for i := range st.Redirects {
+		for _, hopURL := range []string{st.Redirects[i].FromURL, st.Redirects[i].ToURL} {
+			HarvestURLStringSecrets(hopURL, false, func(k string) bool {
+				return isSensitiveOrIdentityFieldName(k, r)
+			}, func(sec string) {
+				r.TrackSecret(sec)
+			})
+		}
 	}
 	if st.Response != nil {
 		for k, vals := range st.Response.Headers {
@@ -1421,7 +3748,29 @@ func (r *Redactor) harvestStepSecrets(st *StepReport) {
 		}
 	}
 	if st.SubCase != nil {
-		r.harvestCaseSecrets(st.SubCase)
+		subRed := r
+		if len(st.SubCase.SensitiveVars) > 0 {
+			subRed = r.CloneWith(r.Mode(), nil, st.SubCase.SensitiveVars...)
+		}
+		subRed.harvestCaseSecrets(st.SubCase)
+		if subRed != r {
+			r.mergeTrackedSecretsFrom(subRed)
+		}
+	}
+}
+
+func collectSensitiveExportVarNames(steps []StepReport, r *Redactor, dst map[string]bool) {
+	for i := range steps {
+		st := &steps[i]
+		for j := range st.Extractions {
+			ex := &st.Extractions[j]
+			if ex.Name != "" && (r.IsSensitiveKey(ex.Name) || r.isSensitiveExtractionExpr(ex.Expr, ex.Type)) {
+				dst[ex.Name] = true
+			}
+		}
+		if st.SubCase != nil {
+			collectSensitiveExportVarNames(st.SubCase.Steps, r, dst)
+		}
 	}
 }
 
@@ -1437,12 +3786,18 @@ func (r *Redactor) redactCaseReport(c *CaseReport, replaceUnsafeTruncated bool) 
 	c.RowName = effRed.redactKeyValLabels(c.RowName)
 	c.Name = effRed.redactKeyValLabels(c.Name)
 	c.BaseURL = effRed.RedactURL(c.BaseURL)
-	c.Error = effRed.redactKeyValLabels(effRed.scrubURLsInText(c.Error))
-	c.SkipReason = effRed.redactKeyValLabels(effRed.scrubURLsInText(c.SkipReason))
+	c.Error = effRed.scrubDiagnosticText(c.Error)
+	c.SkipReason = effRed.scrubDiagnosticText(c.SkipReason)
 	if len(c.Exports) > 0 {
+		sensExports := make(map[string]bool)
+		collectSensitiveExportVarNames(c.Steps, effRed, sensExports)
 		out := make(map[string]any, len(c.Exports))
 		for k, v := range c.Exports {
-			out[k] = effRed.redactAny(k, v)
+			redactK := k
+			if sensExports[k] && !effRed.IsSensitiveKey(k) {
+				redactK = "secret"
+			}
+			out[k] = effRed.redactDiagnosticAny(redactK, v)
 		}
 		c.Exports = out
 	}
@@ -1454,6 +3809,12 @@ func (r *Redactor) redactCaseReport(c *CaseReport, replaceUnsafeTruncated bool) 
 	}
 	if effRed.PII() {
 		c.RedactPII = true
+	}
+	if redactModeRank(c.redactedInProcessMode) < redactModeRank(effRed.Mode()) {
+		c.redactedInProcessMode = effRed.Mode()
+	}
+	if effRed.PII() {
+		c.redactedInProcessPII = true
 	}
 }
 
@@ -1895,6 +4256,18 @@ func (r *Redactor) findCompositeUnderscoreKeySplit(chunk string) int {
 	return -1
 }
 
+func (r *Redactor) upgradeQueryEscapedOrRawMaskTag(val string) (string, bool) {
+	if isAlreadyMaskedLiteral(val) {
+		return r.MaskValue(val), true
+	}
+	if strings.ContainsAny(val, "%+") {
+		if unesc, err := url.QueryUnescape(val); err == nil && isAlreadyMaskedLiteral(unesc) {
+			return url.QueryEscape(r.MaskValue(unesc)), true
+		}
+	}
+	return "", false
+}
+
 func (r *Redactor) scanAndMaskKeyValSegment(s string) string {
 	if !strings.ContainsRune(s, '=') {
 		return s
@@ -1920,12 +4293,46 @@ func (r *Redactor) scanAndMaskKeyValSegment(s string) string {
 		}
 		rawKey := s[kStart:eq]
 		valStart := eq + 1
+		if valStart+1 < len(s) && s[valStart] == '\\' && (s[valStart+1] == '"' || s[valStart+1] == '\'') {
+			quote := s[valStart+1]
+			closeEsc := -1
+			for p := valStart + 2; p+1 < len(s); p++ {
+				if s[p] == '\n' || s[p] == '\r' {
+					break
+				}
+				if s[p] == '\\' && s[p+1] == quote {
+					closeEsc = p
+					break
+				}
+			}
+			if closeEsc > valStart+1 {
+				b.WriteString(s[i : valStart+2])
+				inner := s[valStart+2 : closeEsc]
+				if r.IsSensitiveKey(rawKey) && inner != "" {
+					if up, ok := r.upgradeQueryEscapedOrRawMaskTag(inner); ok {
+						b.WriteString(up)
+					} else {
+						b.WriteString(r.MaskValue(inner))
+					}
+				} else if inner != "" {
+					b.WriteString(r.scanAndMaskKeyValSegment(inner))
+				}
+				b.WriteByte('\\')
+				b.WriteByte(quote)
+				i = closeEsc + 2
+				continue
+			}
+		}
 		if valStart < len(s) && (s[valStart] == '"' || s[valStart] == '\'') {
 			quote := s[valStart]
 			closeRel := -1
 			for p := valStart + 1; p < len(s); p++ {
 				if s[p] == '\n' || s[p] == '\r' {
 					break
+				}
+				if s[p] == '\\' && p+1 < len(s) && (s[p+1] == quote || s[p+1] == '\\') {
+					p++
+					continue
 				}
 				if s[p] == quote {
 					closeRel = p
@@ -1936,9 +4343,13 @@ func (r *Redactor) scanAndMaskKeyValSegment(s string) string {
 				b.WriteString(s[i : valStart+1])
 				inner := s[valStart+1 : closeRel]
 				if r.IsSensitiveKey(rawKey) && inner != "" {
-					b.WriteString(r.MaskValue(inner))
-				} else {
-					b.WriteString(inner)
+					if up, ok := r.upgradeQueryEscapedOrRawMaskTag(inner); ok {
+						b.WriteString(up)
+					} else {
+						b.WriteString(r.MaskValue(inner))
+					}
+				} else if inner != "" {
+					b.WriteString(r.scanAndMaskKeyValSegment(inner))
 				}
 				b.WriteByte(quote)
 				i = closeRel + 1
@@ -1963,7 +4374,11 @@ func (r *Redactor) scanAndMaskKeyValSegment(s string) string {
 		if r.IsSensitiveKey(rawKey) && val != "" {
 			b.WriteString(rawKey)
 			b.WriteByte('=')
-			b.WriteString(r.MaskValue(val))
+			if up, ok := r.upgradeQueryEscapedOrRawMaskTag(val); ok {
+				b.WriteString(up)
+			} else {
+				b.WriteString(r.MaskValue(val))
+			}
 		} else {
 			b.WriteString(s[kStart:valEnd])
 		}
@@ -2000,11 +4415,34 @@ func (r *Redactor) scrubURLsInText(text string) string {
 	if r.IsOff() || text == "" {
 		return text
 	}
-	return urlInTextRe.ReplaceAllStringFunc(text, func(rawURL string) string {
-		trimmed := trimBalancedURLTrailingPunct(rawURL)
-		suffix := rawURL[len(trimmed):]
-		return r.RedactURL(trimmed) + suffix
-	})
+	replaceSeg := func(seg string) string {
+		return urlInTextRe.ReplaceAllStringFunc(seg, func(rawURL string) string {
+			trimmed := trimBalancedURLTrailingPunct(rawURL)
+			suffix := rawURL[len(trimmed):]
+			return r.RedactURL(trimmed) + suffix
+		})
+	}
+	spans := findDiagnosticProtectedSpans(text)
+	if len(spans) == 0 {
+		return replaceSeg(text)
+	}
+	var sb strings.Builder
+	last := 0
+	for _, sp := range spans {
+		if sp.start > last {
+			sb.WriteString(replaceSeg(text[last:sp.start]))
+		}
+		if r.mode == RedactStrict && !sp.isStrict {
+			sb.WriteString("[REDACTED " + sp.tagInner + "]")
+		} else {
+			sb.WriteString(text[sp.start:sp.end])
+		}
+		last = sp.end
+	}
+	if last < len(text) {
+		sb.WriteString(replaceSeg(text[last:]))
+	}
+	return sb.String()
 }
 
 func trimBalancedURLTrailingPunct(rawURL string) string {
@@ -2035,6 +4473,7 @@ func looksLikeUnparseableStructuredBody(body, contentType string) bool {
 	}
 	ctLower := strings.ToLower(contentType)
 	looksStructured := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") ||
+		strings.HasPrefix(trimmed, "<") || strings.Contains(ctLower, "xml") ||
 		strings.Contains(ctLower, "json") || strings.Contains(ctLower, "application/x-www-form-urlencoded")
 	return looksStructured && !json.Valid([]byte(trimmed))
 }
@@ -2049,13 +4488,13 @@ func (r *Redactor) redactStepReport(st *StepReport, replaceUnsafeTruncated bool)
 		return
 	}
 	st.Name = r.redactKeyValLabels(st.Name)
-	st.SkipReason = r.redactKeyValLabels(r.scrubURLsInText(st.SkipReason))
-	st.Error = r.redactKeyValLabels(r.scrubURLsInText(st.Error))
+	st.SkipReason = r.scrubDiagnosticText(st.SkipReason)
+	st.Error = r.scrubDiagnosticText(st.Error)
 	for i := range st.Warnings {
-		st.Warnings[i] = r.redactKeyValLabels(r.scrubURLsInText(st.Warnings[i]))
+		st.Warnings[i] = r.scrubDiagnosticText(st.Warnings[i])
 	}
 	for i := range st.Attempts {
-		st.Attempts[i].Error = r.redactKeyValLabels(r.scrubURLsInText(st.Attempts[i].Error))
+		st.Attempts[i].Error = r.scrubDiagnosticText(st.Attempts[i].Error)
 	}
 	for i := range st.Redirects {
 		st.Redirects[i].FromURL = r.RedactURL(st.Redirects[i].FromURL)
@@ -2064,36 +4503,134 @@ func (r *Redactor) redactStepReport(st *StepReport, replaceUnsafeTruncated bool)
 	if st.Request != nil {
 		st.Request.URL = r.RedactURL(st.Request.URL)
 		ct := headerValueCI(st.Request.Headers, "Content-Type")
+		safeCT := sanitizePlaceholderMediaType(ct)
 		st.Request.Headers = r.RedactHeaderMap(st.Request.Headers)
-		if replaceUnsafeTruncated && st.Request.BodyTruncated && looksLikeUnparseableStructuredBody(st.Request.Body, ct) {
-			st.Request.Body = fmt.Sprintf("[redacted truncated body: content-type=%q total=%d bytes sha256=%s]", ct, st.Request.BodyBytes, st.Request.BodySHA256)
-		} else {
-			st.Request.Body = r.RedactBody(st.Request.Body, ct)
-		}
-		for i, item := range st.Request.MultipartCurl {
-			k, v, ok := strings.Cut(item, "=")
-			if ok && !strings.HasPrefix(v, "@") && r.IsSensitiveKey(k) {
-				st.Request.MultipartCurl[i] = k + "=" + r.MaskValue(v)
-			} else {
-				st.Request.MultipartCurl[i] = r.ScrubText(item)
-			}
-		}
 		for i := range st.Request.MultipartFields {
 			mf := &st.Request.MultipartFields[i]
 			if !mf.IsFile {
-				if r.IsSensitiveKey(mf.Name) {
-					mf.Value = r.MaskValue(mf.Value)
+				r.harvestMultipartTextSecret(mf.Name, mf.Value, mf.ContentType)
+			}
+		}
+		if len(st.Request.MultipartFields) == 0 && st.Request.Body != "" {
+			trimmedReq := strings.TrimSpace(st.Request.Body)
+			if !isExactFoxRedactedBodyPlaceholder(trimmedReq) && (looksLikeRawMultipartPayload(strings.ToLower(ct), []byte(trimmedReq)) || looksLikeRawMultipartBody(trimmedReq)) {
+				if parsed := parseRawMultipartBounded([]byte(st.Request.Body), ct); parsed.harvestIncomplete {
+					st.requestHarvestIncomplete = true
+					r.markHarvestIncomplete()
+				}
+			}
+		}
+		if replaceUnsafeTruncated && st.Request.BodyTruncated && looksLikeUnparseableStructuredBody(st.Request.Body, ct) {
+			st.requestHarvestIncomplete = true
+			r.markHarvestIncomplete()
+			hash := shortSHA256Hex8(st.Request.Body)
+			if len(st.Request.BodySHA256) == 64 {
+				hash = strings.ToLower(st.Request.BodySHA256)
+			}
+			st.Request.Body = fmt.Sprintf("[redacted truncated body: content-type=%q total=%d bytes sha256=%s]", safeCT, st.Request.BodyBytes, hash)
+		} else {
+			st.Request.Body = r.RedactBody(st.Request.Body, ct)
+		}
+		for i := range st.Request.MultipartFields {
+			mf := &st.Request.MultipartFields[i]
+			rawName := mf.Name
+			mf.Name = r.redactMapKey(rawName)
+			if mf.IsFile {
+				if mf.FileName != "" {
+					mf.FileName = r.redactStructuredFileName(safeReportUploadFileName(mf.FileName, ""))
+				}
+				if mf.FilePath != "" {
+					if isCrossPlatformAbsPath(mf.FilePath) {
+						mf.FilePath = safeReportUploadFileName("", mf.FilePath)
+					}
+					mf.FilePath = r.redactStructuredFileName(mf.FilePath)
+				}
+				continue
+			}
+			if isSensitiveOrIdentityFieldName(rawName, r) {
+				mf.Value = r.MaskValue(mf.Value)
+			} else if t := strings.TrimSpace(mf.Value); (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) && json.Valid([]byte(t)) {
+				mf.Value = r.RedactBody(mf.Value, nonEmptyOr(mf.ContentType, "application/json"))
+			} else if strings.Contains(strings.ToLower(mf.ContentType), "application/x-www-form-urlencoded") {
+				mf.Value = r.RedactBody(mf.Value, mf.ContentType)
+			} else {
+				mf.Value = r.scrubDiagnosticText(mf.Value)
+			}
+		}
+		if len(st.Request.MultipartFields) > 0 && len(st.Request.MultipartCurl) > 0 {
+			derived := make([]string, len(st.Request.MultipartFields))
+			for i := range st.Request.MultipartFields {
+				mf := &st.Request.MultipartFields[i]
+				if mf.IsFile {
+					target := nonEmptyOr(mf.FilePath, mf.FileName)
+					if mf.ContentType != "" {
+						derived[i] = fmt.Sprintf("%s=@%s;type=%s", mf.Name, target, r.scrubDiagnosticText(mf.ContentType))
+					} else {
+						derived[i] = fmt.Sprintf("%s=@%s", mf.Name, target)
+					}
 				} else {
-					mf.Value = r.ScrubText(mf.Value)
+					derived[i] = fmt.Sprintf("%s=%s", mf.Name, mf.Value)
+				}
+			}
+			st.Request.MultipartCurl = derived
+		} else if len(st.Request.MultipartCurl) > 0 {
+			r.harvestMultipartCurlSecrets(st.Request.MultipartCurl)
+			for i, item := range st.Request.MultipartCurl {
+				k, v, ok := strings.Cut(item, "=")
+				if !ok {
+					st.Request.MultipartCurl[i] = r.scrubDiagnosticText(item)
+					continue
+				}
+				safeK := r.redactMapKey(k)
+				if isSensitiveOrIdentityFieldName(k, r) {
+					st.Request.MultipartCurl[i] = safeK + "=" + r.MaskValue(v)
+					continue
+				}
+				if strings.HasPrefix(v, "@") {
+					targetAndRest := v[1:]
+					target, rest, hasSemi := strings.Cut(targetAndRest, ";")
+					if isCrossPlatformAbsPath(target) {
+						target = safeReportUploadFileName("", target)
+					}
+					safeTarget := r.redactStructuredFileName(target)
+					if hasSemi {
+						st.Request.MultipartCurl[i] = safeK + "=@" + safeTarget + ";" + r.scrubDiagnosticText(rest)
+					} else {
+						st.Request.MultipartCurl[i] = safeK + "=@" + safeTarget
+					}
+					continue
+				}
+				if t := strings.TrimSpace(v); (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) && json.Valid([]byte(t)) {
+					st.Request.MultipartCurl[i] = safeK + "=" + r.RedactBody(v, "application/json")
+				} else {
+					st.Request.MultipartCurl[i] = safeK + "=" + r.scrubDiagnosticText(v)
 				}
 			}
 		}
 	}
 	if st.Response != nil {
 		ct := st.Response.Headers.Get("Content-Type")
+		safeCT := sanitizePlaceholderMediaType(ct)
 		st.Response.Headers = r.RedactHTTPHeader(st.Response.Headers)
-		if replaceUnsafeTruncated && (st.Response.Truncated || st.Response.DisplayTruncated) && looksLikeUnparseableStructuredBody(st.Response.Body, ct) {
-			st.Response.Body = fmt.Sprintf("[redacted truncated body: content-type=%q total=%d bytes sha256=%s]", ct, st.Response.Size, st.Response.SHA256)
+		if r.Mode() == RedactStrict && (st.requestHarvestIncomplete || r.isHarvestIncomplete()) && strings.TrimSpace(st.Response.Body) != "" {
+			if !exactIncompleteHarvestRespPlaceholderRe.MatchString(strings.TrimSpace(st.Response.Body)) {
+				_ = r.RedactBody(st.Response.Body, ct)
+				respBytes := st.Response.Size
+				if respBytes <= 0 {
+					respBytes = len(st.Response.Body)
+				}
+				respHash := shortSHA256Hex8(st.Response.Body)
+				if len(st.Response.SHA256) >= 8 {
+					respHash = strings.ToLower(st.Response.SHA256[:8])
+				}
+				st.Response.Body = fmt.Sprintf("[redacted response body: incomplete request secret harvest bytes=%d sha256=%s]", respBytes, respHash)
+			}
+		} else if replaceUnsafeTruncated && (st.Response.Truncated || st.Response.DisplayTruncated) && looksLikeUnparseableStructuredBody(st.Response.Body, ct) {
+			hash := shortSHA256Hex8(st.Response.Body)
+			if len(st.Response.SHA256) == 64 {
+				hash = strings.ToLower(st.Response.SHA256)
+			}
+			st.Response.Body = fmt.Sprintf("[redacted truncated body: content-type=%q total=%d bytes sha256=%s]", safeCT, st.Response.Size, hash)
 			st.Response.Encoding = "redacted_truncated"
 		} else {
 			st.Response.Body = r.RedactBody(st.Response.Body, ct)
@@ -2101,12 +4638,14 @@ func (r *Redactor) redactStepReport(st *StepReport, replaceUnsafeTruncated bool)
 	}
 	for i := range st.Extractions {
 		ex := &st.Extractions[i]
-		ex.Error = r.ScrubText(ex.Error)
+		rawExpr := ex.Expr
 		effKey := ex.Name
-		if !r.IsSensitiveKey(effKey) && r.isSensitiveExtractionExpr(ex.Expr, ex.Type) {
+		if !r.IsSensitiveKey(effKey) && r.isSensitiveExtractionExpr(rawExpr, ex.Type) {
 			effKey = "secret"
 		}
-		ex.Value = r.redactAny(effKey, ex.Value)
+		ex.Expr = r.RedactSelector(rawExpr)
+		ex.Error = r.scrubDiagnosticText(ex.Error)
+		ex.Value = r.redactDiagnosticAny(effKey, ex.Value)
 	}
 	for i := range st.Assertions {
 		r.RedactAssertionRecord(&st.Assertions[i])
@@ -2126,16 +4665,18 @@ func (r *Redactor) redactStepReport(st *StepReport, replaceUnsafeTruncated bool)
 	for i := range st.LoopExchanges {
 		lx := &st.LoopExchanges[i]
 		tmp := StepReport{
-			Attempts:  lx.Attempts,
-			Redirects: lx.Redirects,
-			Request:   lx.Request,
-			Response:  lx.Response,
+			Attempts:                 lx.Attempts,
+			Redirects:                lx.Redirects,
+			Request:                  lx.Request,
+			Response:                 lx.Response,
+			requestHarvestIncomplete: lx.requestHarvestIncomplete || st.requestHarvestIncomplete,
 		}
 		r.redactStepReport(&tmp, replaceUnsafeTruncated)
 		lx.Attempts = tmp.Attempts
 		lx.Redirects = tmp.Redirects
 		lx.Request = tmp.Request
 		lx.Response = tmp.Response
+		lx.requestHarvestIncomplete = tmp.requestHarvestIncomplete
 	}
 	if st.SubCase != nil {
 		subReplace := replaceUnsafeTruncated || st.SubCase.RedactMode == "" || redactModeRank(RedactMode(st.SubCase.RedactMode)) < redactModeRank(r.Mode()) || (r.PII() && !st.SubCase.RedactPII)
@@ -2188,7 +4729,14 @@ func (r *Redactor) isSensitiveExtractionExpr(expr, typ string) bool {
 	if lowType == "cookie" {
 		return true
 	}
-	return r.isSensitiveFieldPath(expr)
+	if r.isSensitiveFieldPath(expr) {
+		return true
+	}
+	if r == nil || r.IsOff() || strings.TrimSpace(expr) == "" {
+		return false
+	}
+	_, matched := sanitizeSelectorWithMatcher(expr, "[<redacted-key>]", r.matchesSelectorSegmentSecret, r.collectSelectorDelimiterSecrets())
+	return matched
 }
 
 func (r *Redactor) isSensitiveFieldPath(field string) bool {
@@ -2196,8 +4744,13 @@ func (r *Redactor) isSensitiveFieldPath(field string) bool {
 	if f == "" {
 		return false
 	}
+	if strings.Contains(f, "[<redacted-key>]") || strings.Contains(f, "[<redacted-path>]") {
+		return true
+	}
 	low := strings.ToLower(f)
-	if strings.HasPrefix(low, "cookie:") || strings.HasPrefix(low, "cookies.") || low == "cookies" {
+	if strings.HasPrefix(low, "cookie:") || strings.HasPrefix(low, "cookies:") ||
+		strings.HasPrefix(low, "cookie.") || strings.HasPrefix(low, "cookies.") ||
+		low == "cookie" || low == "cookies" {
 		return true
 	}
 	if leaf := assertionFieldKey(f); leaf != "" && r.IsSensitiveKey(leaf) {
@@ -2217,19 +4770,560 @@ func (r *Redactor) isSensitiveFieldPath(field string) bool {
 	return false
 }
 
-// RedactAssertionRecord sanitizes Actual, Expected, and Message of an AssertionRecord.
+type selectorTokKind uint8
+
+const (
+	selTokDotSeg selectorTokKind = iota
+	selTokQuotedBracket
+	selTokRawBracket
+	selTokUnclosedBracket
+)
+
+type selectorToken struct {
+	kind     selectorTokKind
+	rawText  string
+	unquoted string
+	start    int
+	end      int
+}
+
+func tokenizeSelectorRest(rest string) []selectorToken {
+	var toks []selectorToken
+	n := len(rest)
+	i := 0
+	for i < n {
+		if rest[i] == '[' {
+			tokStart := i
+			if i+1 < n && (rest[i+1] == '\'' || rest[i+1] == '"') {
+				quote := rest[i+1]
+				var sb strings.Builder
+				j := i + 2
+				closed := false
+				for j < n {
+					c := rest[j]
+					if c == '\\' && j+1 < n {
+						sb.WriteByte(rest[j+1])
+						j += 2
+						continue
+					}
+					if c == quote && j+1 < n && rest[j+1] == ']' {
+						j += 2
+						closed = true
+						break
+					}
+					sb.WriteByte(c)
+					j++
+				}
+				if !closed {
+					toks = append(toks, selectorToken{kind: selTokUnclosedBracket, rawText: rest[tokStart:], start: tokStart, end: n})
+					break
+				}
+				toks = append(toks, selectorToken{
+					kind:     selTokQuotedBracket,
+					rawText:  rest[tokStart:j],
+					unquoted: sb.String(),
+					start:    tokStart,
+					end:      j,
+				})
+				i = j
+				if i < n && rest[i] == '.' {
+					i++
+				}
+				continue
+			}
+			endRel := strings.IndexByte(rest[i:], ']')
+			if endRel < 0 {
+				toks = append(toks, selectorToken{kind: selTokUnclosedBracket, rawText: rest[tokStart:], start: tokStart, end: n})
+				break
+			}
+			j := i + endRel + 1
+			inner := rest[i+1 : i+endRel]
+			toks = append(toks, selectorToken{
+				kind:     selTokRawBracket,
+				rawText:  rest[tokStart:j],
+				unquoted: strings.Trim(inner, `'"`),
+				start:    tokStart,
+				end:      j,
+			})
+			i = j
+			if i < n && rest[i] == '.' {
+				i++
+			}
+			continue
+		}
+
+		nextSep := strings.IndexAny(rest[i:], ".[")
+		var j int
+		if nextSep < 0 {
+			j = n
+		} else {
+			j = i + nextSep
+		}
+		if j > i {
+			seg := rest[i:j]
+			toks = append(toks, selectorToken{
+				kind:     selTokDotSeg,
+				rawText:  seg,
+				unquoted: seg,
+				start:    i,
+				end:      j,
+			})
+		}
+		if j < n && rest[j] == '.' {
+			i = j + 1
+		} else {
+			i = j
+		}
+	}
+	return toks
+}
+
+func hasSelectorPathDelimiter(s string) bool {
+	return strings.ContainsAny(s, ".[]'\":")
+}
+
+func sanitizeSelectorWithMatcher(
+	raw string,
+	placeholder string,
+	shouldMaskSeg func(seg string, isNumericBracket bool) bool,
+	delimSecrets []string,
+) (sanitized string, matchedSecret bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "$" || trimmed == "body" {
+		return trimmed, false
+	}
+	prefix := "$"
+	firstSep := byte('.')
+	rest := trimmed
+	lowRest := strings.ToLower(rest)
+	switch {
+	case strings.HasPrefix(rest, "$."):
+		rest = rest[2:]
+	case strings.HasPrefix(rest, "$["):
+		rest = rest[1:]
+	case strings.HasPrefix(lowRest, "body."):
+		prefix = rest[:4]
+		rest = rest[5:]
+	case strings.HasPrefix(lowRest, "headers."):
+		prefix = rest[:7]
+		rest = rest[8:]
+	case strings.HasPrefix(lowRest, "headers:"):
+		prefix = rest[:7]
+		firstSep = ':'
+		rest = rest[8:]
+	case strings.HasPrefix(lowRest, "header."):
+		prefix = rest[:6]
+		rest = rest[7:]
+	case strings.HasPrefix(lowRest, "header:"):
+		prefix = rest[:6]
+		firstSep = ':'
+		rest = rest[7:]
+	case strings.HasPrefix(lowRest, "cookies."):
+		prefix = rest[:7]
+		rest = rest[8:]
+	case strings.HasPrefix(lowRest, "cookies:"):
+		prefix = rest[:7]
+		firstSep = ':'
+		rest = rest[8:]
+	case strings.HasPrefix(lowRest, "cookie."):
+		prefix = rest[:6]
+		rest = rest[7:]
+	case strings.HasPrefix(lowRest, "cookie:"):
+		prefix = rest[:6]
+		firstSep = ':'
+		rest = rest[7:]
+	default:
+		prefix = ""
+	}
+
+	// Pre-sort delimiter-bearing secrets longest-first so superstrings win over prefixes.
+	if len(delimSecrets) > 1 {
+		slices.SortFunc(delimSecrets, func(a, b string) int {
+			if len(a) != len(b) {
+				return len(b) - len(a)
+			}
+			return strings.Compare(a, b)
+		})
+	}
+	if prefix == "" {
+		for _, ds := range delimSecrets {
+			if ds != "" && strings.Contains(rest, ds) {
+				return placeholder, true
+			}
+		}
+		if !strings.ContainsAny(rest, ".[") {
+			if shouldMaskSeg(rest, false) {
+				return placeholder, true
+			}
+			return trimmed, false
+		}
+	}
+
+	toks := tokenizeSelectorRest(rest)
+	var out strings.Builder
+	out.WriteString(prefix)
+	wroteAfterPrefix := false
+	nextSep := func() byte {
+		if !wroteAfterPrefix {
+			wroteAfterPrefix = true
+			return firstSep
+		}
+		return '.'
+	}
+
+	emitPlaceholder := func() {
+		matchedSecret = true
+		if out.Len() > 0 {
+			out.WriteByte(nextSep())
+			out.WriteString(placeholder)
+		} else {
+			wroteAfterPrefix = true
+			out.WriteString(placeholder)
+		}
+	}
+
+	i := 0
+	for i < len(toks) {
+		tk := toks[i]
+		if tk.kind == selTokUnclosedBracket {
+			emitPlaceholder()
+			break
+		}
+		// 1. Priority multi-token match for known secrets containing path delimiters
+		//    (such as "amber.sky", "a[0]", or "k'v") before single-segment checks.
+		if tk.kind != selTokQuotedBracket && len(delimSecrets) > 0 {
+			spanEndTok := -1
+			for _, ds := range delimSecrets {
+				if ds == "" {
+					continue
+				}
+				searchFrom := tk.start
+				rel := strings.Index(rest[searchFrom:], ds)
+				if rel < 0 {
+					continue
+				}
+				mStart := searchFrom + rel
+				mEnd := mStart + len(ds)
+				if mStart >= tk.start && mStart < tk.end {
+					j := i
+					for j+1 < len(toks) && toks[j].end < mEnd {
+						j++
+					}
+					if mEnd <= toks[j].end && j > spanEndTok {
+						spanEndTok = j
+					}
+				}
+			}
+			if spanEndTok >= i {
+				emitPlaceholder()
+				i = spanEndTok + 1
+				continue
+			}
+		}
+
+		switch tk.kind {
+		case selTokQuotedBracket:
+			if shouldMaskSeg(tk.unquoted, false) {
+				emitPlaceholder()
+			} else {
+				wroteAfterPrefix = true
+				out.WriteString(tk.rawText)
+			}
+		case selTokRawBracket:
+			inner := tk.rawText[1 : len(tk.rawText)-1]
+			if inner == "*" || inner == "#" {
+				wroteAfterPrefix = true
+				out.WriteString(tk.rawText)
+			} else if digitsOnlyKeyRe.MatchString(inner) {
+				if shouldMaskSeg(inner, true) {
+					emitPlaceholder()
+				} else {
+					wroteAfterPrefix = true
+					out.WriteString(tk.rawText)
+				}
+			} else if shouldMaskSeg(tk.unquoted, false) {
+				emitPlaceholder()
+			} else {
+				wroteAfterPrefix = true
+				out.WriteString(tk.rawText)
+			}
+		case selTokDotSeg:
+			if shouldMaskSeg(tk.unquoted, false) {
+				emitPlaceholder()
+			} else if out.Len() > 0 {
+				out.WriteByte(nextSep())
+				out.WriteString(tk.rawText)
+			} else {
+				wroteAfterPrefix = true
+				out.WriteString(tk.rawText)
+			}
+		}
+		i++
+	}
+	return out.String(), matchedSecret
+}
+
+func (r *Redactor) collectSelectorDelimiterSecrets() []string {
+	if r == nil || r.IsOff() {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []string
+	for _, m := range []map[string]bool{r.mapKeySecrets, r.credentials, r.secrets} {
+		for s := range m {
+			trimmed := strings.TrimSpace(s)
+			if trimmed != "" && !isAlreadyMaskedLiteral(trimmed) && hasSelectorPathDelimiter(trimmed) && !seen[trimmed] {
+				seen[trimmed] = true
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func (r *Redactor) matchesSelectorSegmentSecret(seg string, isNumericBracket bool) bool {
+	if r == nil || r.IsOff() || seg == "" || seg == "[<redacted-key>]" {
+		return false
+	}
+	if isNumericBracket {
+		// Avoid masking small array indices like [0] or [1] unless >= 4 digits or an explicit credential.
+		if r.isExactCredential(seg) {
+			return true
+		}
+		if len(seg) < 4 {
+			return false
+		}
+		r.mu.RLock()
+		ok := r.mapKeySecrets[seg]
+		r.mu.RUnlock()
+		return ok
+	}
+	return r.isExactCredential(seg) || r.matchesMapKeySecret(seg) || credPrefixKeyRe.MatchString(seg) || jwtPrefixKeyRe.MatchString(seg)
+}
+
+// RedactSelector sanitizes JSONPath / GJSON / header / cookie assertion
+// selectors, masking segments and multi-segment spans matching tracked secrets
+// (including short tokens and delimiter-bearing secrets such as "amber.sky").
+func (r *Redactor) RedactSelector(selector string) string {
+	if r.IsOff() || selector == "" {
+		return selector
+	}
+	clean, _ := sanitizeSelectorWithMatcher(selector, "[<redacted-key>]", r.matchesSelectorSegmentSecret, r.collectSelectorDelimiterSecrets())
+	return r.scrubDiagnosticText(clean)
+}
+
+var reservedDiagnosticWords = map[string]bool{
+	"true": true, "false": true, "null": true,
+	"string": true, "number": true, "boolean": true, "object": true, "array": true,
+	"matched": true, "redacted": true, "sha256": true,
+}
+
+func findDiagnosticProtectedSpans(s string) []existingRedactSpan {
+	spans := findAllExistingRedactionSpans(s)
+	for _, sentinel := range []string{"[<redacted-key>]", "[<redacted-path>]", "[<redacted>]", "[<dict-key>]", "[REDACTED]"} {
+		from := 0
+		for from < len(s) {
+			idx := strings.Index(s[from:], sentinel)
+			if idx < 0 {
+				break
+			}
+			st := from + idx
+			spans = append(spans, existingRedactSpan{start: st, end: st + len(sentinel), isStrict: true})
+			from = st + len(sentinel)
+		}
+	}
+	if len(spans) <= 1 {
+		return spans
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	filtered := spans[:0]
+	lastEnd := 0
+	for _, sp := range spans {
+		if sp.start >= lastEnd {
+			filtered = append(filtered, sp)
+			lastEnd = sp.end
+		}
+	}
+	return filtered
+}
+
+func replaceShortTokenWithBoundaries(seg string, tok, masked string, pureDigits bool) string {
+	if seg == "" || tok == "" || !strings.Contains(seg, tok) {
+		return seg
+	}
+	var b strings.Builder
+	cur := 0
+	changed := false
+	for cur < len(seg) {
+		idx := strings.Index(seg[cur:], tok)
+		if idx < 0 {
+			if !changed {
+				return seg
+			}
+			b.WriteString(seg[cur:])
+			break
+		}
+		pos := cur + idx
+		end := pos + len(tok)
+		leftOK := true
+		rightOK := true
+		if pos > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(seg[:pos])
+			if pureDigits {
+				leftOK = !unicode.IsDigit(prev)
+			} else {
+				leftOK = !isUnicodeAlnum(prev)
+			}
+		}
+		if end < len(seg) {
+			next, _ := utf8.DecodeRuneInString(seg[end:])
+			if pureDigits {
+				rightOK = !unicode.IsDigit(next)
+			} else {
+				rightOK = !isUnicodeAlnum(next)
+			}
+		}
+		if leftOK && rightOK {
+			b.WriteString(seg[cur:pos])
+			b.WriteString(masked)
+			cur = end
+			changed = true
+		} else {
+			b.WriteString(seg[cur : pos+1])
+			cur = pos + 1
+		}
+	}
+	if !changed {
+		return seg
+	}
+	return b.String()
+}
+
+func (r *Redactor) scrubShortMapKeyTokens(text string) string {
+	if r == nil || r.IsOff() || text == "" {
+		return text
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || isAlreadyMaskedLiteral(trimmed) {
+		return text
+	}
+	r.mu.RLock()
+	if len(r.mapKeySecrets) == 0 {
+		r.mu.RUnlock()
+		return text
+	}
+	exactWhole := r.mapKeySecrets[text] || r.mapKeySecrets[trimmed]
+	tokens := make([]string, 0, len(r.mapKeySecrets))
+	for tok := range r.mapKeySecrets {
+		t := strings.TrimSpace(tok)
+		if t == "" || isAlreadyMaskedLiteral(t) || reservedDiagnosticWords[strings.ToLower(t)] {
+			continue
+		}
+		if isPureDigits(t) && len(t) < 4 {
+			continue
+		}
+		if !isPureDigits(t) && len(t) < 2 {
+			continue
+		}
+		tokens = append(tokens, t)
+	}
+	r.mu.RUnlock()
+
+	if exactWhole && !reservedDiagnosticWords[strings.ToLower(trimmed)] {
+		return r.MaskValue(trimmed)
+	}
+	if len(tokens) == 0 {
+		return text
+	}
+	slices.SortFunc(tokens, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+
+	curText := text
+	for _, tok := range tokens {
+		masked := r.MaskValue(tok)
+		pureDig := isPureDigits(tok)
+		candidates := []struct {
+			needle string
+			repl   string
+		}{{needle: tok, repl: masked}}
+		if qInner, ok := goQuotedInnerEscape(tok); ok {
+			candidates = append(candidates, struct {
+				needle string
+				repl   string
+			}{needle: qInner, repl: goQuotedInnerValue(masked)})
+		}
+		for _, cand := range candidates {
+			if !strings.Contains(curText, cand.needle) {
+				continue
+			}
+			spans := findDiagnosticProtectedSpans(curText)
+			if len(spans) == 0 {
+				curText = replaceShortTokenWithBoundaries(curText, cand.needle, cand.repl, pureDig)
+				continue
+			}
+			var sb strings.Builder
+			last := 0
+			for _, sp := range spans {
+				if sp.start > last {
+					sb.WriteString(replaceShortTokenWithBoundaries(curText[last:sp.start], cand.needle, cand.repl, pureDig))
+				}
+				sb.WriteString(curText[sp.start:sp.end])
+				last = sp.end
+			}
+			if last < len(curText) {
+				sb.WriteString(replaceShortTokenWithBoundaries(curText[last:], cand.needle, cand.repl, pureDig))
+			}
+			curText = sb.String()
+		}
+	}
+	return curText
+}
+
+// scrubDiagnosticText sanitizes assertion descriptions, messages, warnings,
+// skip reasons, and errors against URLs, key=val labels, full secrets, AND
+// short tracked map-key/identity secrets (such as "violet" or "amber.sky").
+func (r *Redactor) scrubDiagnosticText(text string) string {
+	if r.IsOff() || text == "" {
+		return text
+	}
+	out := r.scrubShortMapKeyTokens(r.scrubURLsInText(text))
+	out = r.redactKeyValLabels(out)
+	out = r.scrubShortMapKeyTokens(out)
+	return r.scrubForgedRedactedSpans(out)
+}
+
+func (r *Redactor) redactDiagnosticAny(key string, val any) any {
+	out := r.redactAny(key, val)
+	if s, ok := out.(string); ok {
+		return r.scrubDiagnosticText(s)
+	}
+	return out
+}
+
+// RedactAssertionRecord sanitizes Description, Field, Actual, Expected, and Message of an AssertionRecord.
 func (r *Redactor) RedactAssertionRecord(as *AssertionRecord) {
 	if r.IsOff() || as == nil {
 		return
 	}
-	fieldKey := assertionFieldKey(as.Field)
-	isSensField := (fieldKey != "" && r.IsSensitiveKey(fieldKey)) || r.isSensitiveFieldPath(as.Field)
+	rawField := as.Field
+	fieldKey := assertionFieldKey(rawField)
+	cleanField, fieldMatchedSecret := sanitizeSelectorWithMatcher(rawField, "[<redacted-key>]", r.matchesSelectorSegmentSecret, r.collectSelectorDelimiterSecrets())
+	as.Field = r.scrubDiagnosticText(cleanField)
+	as.Description = r.scrubDiagnosticText(as.Description)
+
+	isSensField := (fieldKey != "" && r.IsSensitiveKey(fieldKey)) || r.isSensitiveFieldPath(rawField) || (fieldMatchedSecret && as.Kind != "schema_drift")
 	redactKey := fieldKey
 	if isSensField && (redactKey == "" || !r.IsSensitiveKey(redactKey)) {
 		redactKey = "secret"
 	}
-	as.Actual = r.redactAny(redactKey, as.Actual)
-	as.Expected = r.redactAny(redactKey, as.Expected)
+	as.Actual = r.redactDiagnosticAny(redactKey, as.Actual)
+	as.Expected = r.redactDiagnosticAny(redactKey, as.Expected)
 	if isSensField {
 		if as.Message != "" {
 			as.Message = fmt.Sprintf("sensitive field %q assertion failed (actual=%s, expected=%s)",
@@ -2237,7 +5331,7 @@ func (r *Redactor) RedactAssertionRecord(as *AssertionRecord) {
 		}
 		return
 	}
-	as.Message = r.ScrubText(as.Message)
+	as.Message = r.scrubDiagnosticText(as.Message)
 }
 
 type sanitizedWrappedError struct {
@@ -2276,7 +5370,7 @@ func sanitizeTransportError(r *Redactor, err error) error {
 		return err
 	}
 	raw := err.Error()
-	clean := r.redactKeyValLabels(r.scrubURLsInText(raw))
+	clean := r.scrubDiagnosticText(raw)
 	if clean == raw {
 		return err
 	}
@@ -2290,7 +5384,7 @@ func scrubError(r *Redactor, err error) error {
 		return err
 	}
 	raw := err.Error()
-	clean := r.redactKeyValLabels(r.scrubURLsInText(raw))
+	clean := r.scrubDiagnosticText(raw)
 	if clean == raw {
 		return err
 	}
@@ -2302,23 +5396,26 @@ func scrubError(r *Redactor, err error) error {
 }
 
 // caseNeedsRedaction reports whether c (or any nested SubCase) lacks proven
-// per-case redaction matching target's mode and PII requirement.
-// An empty per-case RedactMode (e.g. legacy reports) is treated as unknown.
+// in-process redaction matching target's mode and PII requirement.
+// Offline/deserialized or hand-constructed CaseReports (redactedInProcessMode == "")
+// are always verified through an idempotent redaction pass so forged RedactMode
+// labels cannot bypass secret harvesting.
 func caseNeedsRedaction(c *CaseReport, target *Redactor) bool {
 	if c == nil || target.IsOff() {
 		return false
 	}
-	if c.RedactMode == "" {
+	if c.RedactMode == "" || c.redactedInProcessMode == "" {
 		return true
 	}
-	if redactModeRank(RedactMode(c.RedactMode)) < redactModeRank(target.Mode()) {
+	if redactModeRank(RedactMode(c.RedactMode)) < redactModeRank(target.Mode()) ||
+		redactModeRank(c.redactedInProcessMode) < redactModeRank(target.Mode()) {
 		return true
 	}
-	if target.PII() && !c.RedactPII {
+	if target.PII() && (!c.RedactPII || !c.redactedInProcessPII) {
 		return true
 	}
 	target.mu.RLock()
-	hasExtra := len(target.extraKeys) > 0 || len(target.secrets) > 0 || len(target.credentials) > 0
+	hasExtra := len(target.extraKeys) > 0 || len(target.secrets) > 0 || len(target.credentials) > 0 || len(target.mapKeySecrets) > 0
 	target.mu.RUnlock()
 	if hasExtra {
 		return true
@@ -2336,15 +5433,17 @@ func ensureCaseRedacted(c *CaseReport, target *Redactor) {
 	if c == nil || target.IsOff() {
 		return
 	}
-	caseRed := target
-	if len(c.SensitiveVars) > 0 {
-		caseRed = target.CloneWith(target.Mode(), nil, c.SensitiveVars...)
-	}
+	caseRed := target.CloneWith(target.Mode(), nil, c.SensitiveVars...)
 	caseRed.mu.RLock()
-	hasExtra := len(caseRed.extraKeys) > 0 || len(caseRed.secrets) > 0 || len(caseRed.credentials) > 0
+	hasExtra := len(caseRed.extraKeys) > 0 || len(caseRed.secrets) > 0 || len(caseRed.credentials) > 0 || len(caseRed.mapKeySecrets) > 0 || caseRed.harvestIncomplete
 	caseRed.mu.RUnlock()
-	if hasExtra || c.RedactMode == "" || redactModeRank(RedactMode(c.RedactMode)) < redactModeRank(caseRed.Mode()) || (caseRed.PII() && !c.RedactPII) {
-		caseRed.redactCaseReport(c, true)
+	modeUpgrade := c.RedactMode == "" || redactModeRank(RedactMode(c.RedactMode)) < redactModeRank(caseRed.Mode())
+	piiUpgrade := caseRed.PII() && !c.RedactPII
+	unprovenInProcess := c.redactedInProcessMode == "" ||
+		redactModeRank(c.redactedInProcessMode) < redactModeRank(caseRed.Mode()) ||
+		(caseRed.PII() && !c.redactedInProcessPII)
+	if hasExtra || modeUpgrade || piiUpgrade || unprovenInProcess {
+		caseRed.redactCaseReport(c, modeUpgrade)
 		return
 	}
 	// Parent case meets floor, but check nested sub-cases individually.
@@ -2355,6 +5454,19 @@ func ensureCaseRedacted(c *CaseReport, target *Redactor) {
 	}
 }
 
+func scrubIncompleteReasonWithCases(base *Redactor, reason string, cases []CaseReport) string {
+	if base == nil || base.IsOff() || reason == "" {
+		return reason
+	}
+	reasonRed := base.CloneWith(base.Mode(), nil)
+	for i := range cases {
+		cRed := base.CloneWith(base.Mode(), nil, cases[i].SensitiveVars...)
+		cRed.harvestCaseSecrets(&cases[i])
+		reasonRed.mergeTrackedSecretsFrom(cRed)
+	}
+	return reasonRed.scrubDiagnosticText(reason)
+}
+
 func headerValueCI(hdrs map[string]string, want string) string {
 	for k, v := range hdrs {
 		if strings.EqualFold(k, want) {
@@ -2362,4 +5474,204 @@ func headerValueCI(hdrs map[string]string, want string) string {
 		}
 	}
 	return ""
+}
+
+const maxSchemaVisitOps = 250000
+
+var (
+	digitsOnlyKeyRe = regexp.MustCompile(`^\d+$`)
+	jwtPrefixKeyRe  = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]{8,}\.`)
+	credPrefixKeyRe = regexp.MustCompile(`^(?:sk-[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|tok_[A-Za-z0-9_-]{6,}|Bearer\s+\S+|Basic\s+\S+)$`)
+
+	identityFieldWords = map[string]bool{
+		"username": true, "user_name": true, "userid": true, "user_id": true,
+		"uid": true, "account": true, "account_id": true, "login": true,
+		"email": true, "mail": true, "phone": true, "mobile": true, "tel": true,
+		"id_card": true, "idcard": true, "ssn": true, "openid": true, "unionid": true,
+	}
+)
+
+// IsIdentityFieldName reports whether key names a user/account/contact identity field.
+func IsIdentityFieldName(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	return k != "" && identityFieldWords[k]
+}
+
+func isSensitiveOrIdentityFieldName(key string, red *Redactor) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return false
+	}
+	if identityFieldWords[k] || sensitiveExactWords[k] || isBuiltInSensitiveKey(key) {
+		return true
+	}
+	if red != nil && red.IsSensitiveKey(key) {
+		return true
+	}
+	return false
+}
+
+func isMultipartContentType(contentType string) bool {
+	trimmed := strings.TrimSpace(contentType)
+	if trimmed == "" {
+		return false
+	}
+	if mediaType, _, err := mime.ParseMediaType(trimmed); err == nil {
+		return strings.HasPrefix(strings.ToLower(mediaType), "multipart/")
+	}
+	return strings.Contains(strings.ToLower(trimmed), "multipart/")
+}
+
+func extractSafeMultipartMediaType(contentType string) string {
+	trimmed := strings.TrimSpace(contentType)
+	if trimmed != "" {
+		if mediaType, _, err := mime.ParseMediaType(trimmed); err == nil {
+			mt := strings.ToLower(strings.TrimSpace(mediaType))
+			if strings.HasPrefix(mt, "multipart/") && safeMediaTypeTokenRe.MatchString(mt) {
+				return mt
+			}
+		}
+	}
+	return "multipart/form-data"
+}
+
+func isFoxMultipartSummary(body string) bool {
+	return isFoxMultipartSummaryBody(strings.TrimSpace(body))
+}
+
+func looksLikeRawMultipartBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || isFoxMultipartSummaryBody(trimmed) {
+		return false
+	}
+	if isExactFoxRedactedBodyPlaceholder(trimmed) || exactJUnitOmittedMultipartPlaceholderRe.MatchString(trimmed) {
+		return false
+	}
+	cand, _, overflow := findMultipartBoundaryBounded([]byte(trimmed))
+	return cand != "" || overflow
+}
+
+func sanitizeFoxMultipartSummaryPaths(body string) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(line), `-- file `) {
+			continue
+		}
+		line = multipartSummaryFileName.ReplaceAllStringFunc(line, func(seg string) string {
+			m := multipartSummaryFileName.FindStringSubmatch(seg)
+			if len(m) != 2 {
+				return seg
+			}
+			rawName := m[1]
+			if unq, err := strconv.Unquote(`"` + rawName + `"`); err == nil {
+				rawName = unq
+			}
+			return fmt.Sprintf("filename=%q", safeReportUploadFileName(rawName, ""))
+		})
+		line = multipartSummarySourceRe.ReplaceAllStringFunc(line, func(seg string) string {
+			m := multipartSummarySourceRe.FindStringSubmatch(seg)
+			if len(m) != 2 {
+				return seg
+			}
+			src := strings.TrimSpace(m[1])
+			if src == "in-memory" || !isCrossPlatformAbsPath(src) {
+				return seg
+			}
+			return "(source=" + safeReportUploadFileName("", src) + ")"
+		})
+		lines[i] = line
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (r *Redactor) harvestOutgoingRequestSecrets(fullURL string, headers map[string]string, multipartFields []MultipartFieldRecord, bodyBytes []byte) bool {
+	if r == nil || r.IsOff() {
+		return false
+	}
+	incomplete := false
+	HarvestURLStringSecrets(fullURL, false, func(k string) bool {
+		return isSensitiveOrIdentityFieldName(k, r)
+	}, func(sec string) {
+		r.TrackSecret(sec)
+	})
+	for k, v := range headers {
+		r.trackHeaderSecret(k, v)
+	}
+	for _, mf := range multipartFields {
+		if !mf.IsFile {
+			r.harvestMultipartTextSecret(mf.Name, mf.Value, mf.ContentType)
+		}
+	}
+	if len(multipartFields) == 0 && len(bodyBytes) > 0 {
+		rawCT := headerValueCI(headers, "Content-Type")
+		trimmed := bytes.TrimSpace(bodyBytes)
+		ctLower := strings.ToLower(rawCT)
+		switch {
+		case isMultipartContentType(rawCT) || looksLikeRawMultipartPayload(ctLower, trimmed) || looksLikeRawMultipartBody(string(trimmed)):
+			parsed := parseRawMultipartBounded(bodyBytes, rawCT)
+			for _, p := range parsed.parts {
+				if !p.isFile {
+					r.harvestMultipartTextSecret(p.name, p.value, p.contentType)
+				}
+			}
+			if parsed.harvestIncomplete {
+				incomplete = true
+				r.markHarvestIncomplete()
+			}
+		case (len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')) || strings.Contains(ctLower, "json"):
+			var decoded any
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.UseNumber()
+			if dec.Decode(&decoded) == nil {
+				var visits int
+				r.harvestJSONMapKeySecrets(decoded, false, 0, &visits)
+			}
+		case strings.Contains(ctLower, "application/x-www-form-urlencoded"):
+			harvestDelimitedKVPairs(string(bodyBytes), true, func(k string) bool {
+				return isSensitiveOrIdentityFieldName(k, r)
+			}, func(sec string) {
+				r.TrackSecret(sec)
+			})
+		case strings.Contains(ctLower, "xml") || (len(trimmed) > 0 && trimmed[0] == '<'):
+			_ = r.redactXMLTags(string(bodyBytes))
+		}
+	}
+	return incomplete
+}
+
+func (r *Redactor) harvestHTTPResponseHeaderSecrets(resp *http.Response) {
+	if r == nil || r.IsOff() || resp == nil {
+		return
+	}
+	for _, c := range resp.Cookies() {
+		if c != nil && c.Value != "" {
+			r.TrackSecret(c.Value)
+		}
+	}
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			r.trackHeaderSecret(k, v)
+		}
+	}
+}
+
+func (r *Redactor) harvestRedirectHopSecrets(prevResp *http.Response, nextReq *http.Request) {
+	if r == nil || r.IsOff() {
+		return
+	}
+	r.harvestHTTPResponseHeaderSecrets(prevResp)
+	if nextReq != nil {
+		if nextReq.URL != nil {
+			HarvestURLStringSecrets(nextReq.URL.String(), false, func(k string) bool {
+				return isSensitiveOrIdentityFieldName(k, r)
+			}, func(sec string) {
+				r.TrackSecret(sec)
+			})
+		}
+		for k, vals := range nextReq.Header {
+			for _, v := range vals {
+				r.trackHeaderSecret(k, v)
+			}
+		}
+	}
 }

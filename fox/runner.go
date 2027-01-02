@@ -72,16 +72,18 @@ type Runner struct {
 	outMu              *sync.Mutex
 	allowWithoutEnv    bool
 	suppressReportHint bool
-	// envRedactErr / envReportFmtErr record invalid FOX_REDACT / FOX_REPORT_FORMAT
+	// envRedactErr / envReportFmtErr / envJUnitDetailErr record invalid FOX_*
 	// values. Runs fail closed with ErrConfig until an explicit With* call
 	// overrides the environment.
-	envRedactErr    error
-	envReportFmtErr error
-	resMu           sync.Mutex
-	lastReport      *RunReport
-	lastHTMLPath    string
-	lastJUnitPath   string
-	sinks           *sinkManager
+	envRedactErr      error
+	envReportFmtErr   error
+	envJUnitDetailErr error
+	junitDetailErr    error
+	resMu             sync.Mutex
+	lastReport        *RunReport
+	lastHTMLPath      string
+	lastJUnitPath     string
+	sinks             *sinkManager
 }
 
 // NewRunner creates a Runner bound to an optional *testing.T.
@@ -118,6 +120,13 @@ func NewRunner(t *testing.T) *Runner {
 			}
 		} else {
 			r.envReportFmtErr = err
+		}
+	}
+	if rawDetail := strings.TrimSpace(os.Getenv("FOX_JUNIT_HTTP_DETAIL")); rawDetail != "" {
+		if mode, err := ParseJUnitHTTPDetailMode(rawDetail); err == nil {
+			r.junitReportOpts.HTTPDetail = mode
+		} else {
+			r.envJUnitDetailErr = err
 		}
 	}
 	return r
@@ -264,9 +273,44 @@ func (r *Runner) WithReportFormats(formats ...ReportFormat) *Runner {
 	return r
 }
 
-// WithJUnitReportOptions sets optional suite/classname overrides for JUnit XML output.
+// WithJUnitReportOptions sets optional suite/classname overrides and HTTP
+// payload detail level for JUnit XML output. When opts.HTTPDetail is empty, any
+// previously configured HTTPDetail (e.g. from FOX_JUNIT_HTTP_DETAIL or
+// WithJUnitHTTPDetail) is preserved.
 func (r *Runner) WithJUnitReportOptions(opts JUnitReportOptions) *Runner {
+	prevDetail := r.junitReportOpts.HTTPDetail
 	r.junitReportOpts = opts
+	if strings.TrimSpace(string(opts.HTTPDetail)) == "" {
+		r.junitReportOpts.HTTPDetail = prevDetail
+		return r
+	}
+	r.envJUnitDetailErr = nil
+	if parsed, err := ParseJUnitHTTPDetailMode(string(opts.HTTPDetail)); err == nil {
+		r.junitReportOpts.HTTPDetail = parsed
+		r.junitDetailErr = nil
+	} else {
+		r.junitDetailErr = err
+	}
+	return r
+}
+
+// WithJUnitHTTPDetail configures how much HTTP request/response payload detail
+// is embedded into JUnit XML ("failure" by default, "all" for every step, or
+// "none" to omit body/header previews), overriding FOX_JUNIT_HTTP_DETAIL.
+func (r *Runner) WithJUnitHTTPDetail(mode JUnitHTTPDetailMode) *Runner {
+	r.envJUnitDetailErr = nil
+	if strings.TrimSpace(string(mode)) == "" {
+		r.junitDetailErr = nil
+		r.junitReportOpts.HTTPDetail = ""
+		return r
+	}
+	parsed, err := ParseJUnitHTTPDetailMode(string(mode))
+	if err != nil {
+		r.junitDetailErr = err
+		return r
+	}
+	r.junitDetailErr = nil
+	r.junitReportOpts.HTTPDetail = parsed
 	return r
 }
 
@@ -389,6 +433,9 @@ func (r *Runner) cloneForExecution() *Runner {
 	var cpRed *Redactor
 	if r.redactor != nil {
 		cpRed = r.redactor.CloneWith("", nil)
+		if len(cpVars) > 0 {
+			cpRed.ObserveMap(cpVars)
+		}
 	}
 	return &Runner{
 		t:                  r.t,
@@ -420,6 +467,8 @@ func (r *Runner) cloneForExecution() *Runner {
 		sinks:              newSinkManager(),
 		envRedactErr:       r.envRedactErr,
 		envReportFmtErr:    r.envReportFmtErr,
+		envJUnitDetailErr:  r.envJUnitDetailErr,
+		junitDetailErr:     r.junitDetailErr,
 	}
 }
 
@@ -559,7 +608,7 @@ func (r *Runner) RunContext(ctx context.Context, cases ...ITestCase) error {
 		firstErr = combineRunAndWriteErr(firstErr, wErr)
 	}
 	r.setLastResults(exec.LastReport(), exec.LastHTMLReportPath(), exec.LastJUnitReportPath())
-	return firstErr
+	return scrubError(exec.redactor, firstErr)
 }
 
 func (r *Runner) executeConfiguredCase(
@@ -822,7 +871,7 @@ func (r *Runner) RunSuiteContext(ctx context.Context, entries []CaseEntry) error
 			journal.writeCase(cRep)
 			report.Success = false
 			if firstErr == nil {
-				firstErr = wrapFoxErr(KindOf(instErr), "", fmt.Errorf("case %q: %w", entry.ID, instErr))
+				firstErr = scrubError(exec.redactor, wrapFoxErr(KindOf(instErr), "", fmt.Errorf("case %q: %w", entry.ID, instErr)))
 			}
 			if exec.failurePolicy == FailurePolicyStopOnFail {
 				break
@@ -881,7 +930,7 @@ func (r *Runner) RunSuiteContext(ctx context.Context, entries []CaseEntry) error
 		firstErr = combineRunAndWriteErr(firstErr, wErr)
 	}
 	r.setLastResults(exec.LastReport(), exec.LastHTMLReportPath(), exec.LastJUnitReportPath())
-	return firstErr
+	return scrubError(exec.redactor, firstErr)
 }
 
 var (
@@ -1084,7 +1133,7 @@ func (r *Runner) RunWithParametersContext(ctx context.Context, tc ITestCase, row
 		firstErr = combineRunAndWriteErr(firstErr, wErr)
 	}
 	r.setLastResults(exec.LastReport(), exec.LastHTMLReportPath(), exec.LastJUnitReportPath())
-	return firstErr
+	return scrubError(exec.redactor, firstErr)
 }
 
 func (r *Runner) withSubTest(subT *testing.T, fn func()) {
@@ -1486,6 +1535,9 @@ func (r *Runner) runCase(
 		scope.warnf = r.logf
 		scope.allowedRoot = r.workspaceBoundaryRoot()
 	}
+	caseRed.ObserveMap(scope.platform)
+	caseRed.ObserveMap(scope.config)
+	caseRed.ObserveMap(scope.session)
 	for _, sf := range cfg.declarativeSupportFiles {
 		if _, err := scope.checkPathBoundary(sf); err != nil {
 			return rep, caseRed, failCase(&rep, started, wrapFoxErr(ErrConfig, "", err))
@@ -1548,6 +1600,7 @@ func (r *Runner) runCase(
 					fMode = clampRedactMode(fMode, floor)
 				}
 				caseRed = caseRed.CloneWith(fMode, piiPtr)
+				caseRed.ObserveMap(r.platformVars)
 			}
 			if parsed.Report.RedactPII != nil {
 				piiVal := *parsed.Report.RedactPII
@@ -2049,7 +2102,8 @@ func (r *Runner) runStep(
 					stepErr = newFoxErrf(ErrConfig, "", "step %q sub-case %q (call chain: %s): missing required input variables: %s",
 						sp.name, subCfg.Name, strings.Join(chain, " -> "), strings.Join(missingReq, ", "))
 				} else {
-					subRep, _, err := r.runCase(ctx, pool, red, limits, subTC, env, childScope, baseURL, caseHeaders, caseCookies)
+					subRep, subRed, err := r.runCase(ctx, pool, red, limits, subTC, env, childScope, baseURL, caseHeaders, caseCookies)
+					red.mergeTrackedSecretsFrom(subRed)
 					for secret := range childScope.aiSecrets {
 						scope.noteAISecret(secret)
 						red.TrackCredential(secret)
@@ -2315,6 +2369,7 @@ func (r *Runner) effectiveCaseRedactor(cfg *Config, baseDir, env string) (*Redac
 	if r.platformMode && caseRed.IsOff() {
 		caseRed = caseRed.CloneWith(RedactMask, nil)
 	}
+	caseRed.ObserveMap(r.platformVars)
 	if cfg == nil || len(cfg.ConfigFiles) == 0 {
 		return caseRed, true
 	}
@@ -2345,6 +2400,7 @@ func (r *Runner) effectiveCaseRedactor(cfg *Config, baseDir, env string) (*Redac
 					fMode = clampRedactMode(fMode, floor)
 				}
 				caseRed = caseRed.CloneWith(fMode, piiPtr)
+				caseRed.ObserveMap(r.platformVars)
 			}
 			if parsed.Report.RedactPII != nil {
 				piiVal := *parsed.Report.RedactPII
@@ -2694,6 +2750,9 @@ func (r *Runner) runHTTPStep(
 	if len(bodyBytes) > 0 {
 		sum := sha256.Sum256(bodyBytes)
 		reqBodySHA256 = hex.EncodeToString(sum[:])
+	}
+	if red.harvestOutgoingRequestSecrets(fullURL, headers, multipartFields, bodyBytes) {
+		rep.requestHarvestIncomplete = true
 	}
 	bodyForStore := displayBody
 	if !red.IsOff() && bodyForStore != "" {
@@ -3069,6 +3128,7 @@ func (r *Runner) runHTTPStep(
 		for _, cv := range observedCookies {
 			red.TrackSecret(cv)
 		}
+		red.harvestHTTPResponseHeaderSecrets(httpResp)
 		var aiThExpr any
 		var hasAIThExpr bool
 		for _, vRule := range sp.validators {
@@ -3410,6 +3470,7 @@ func (r *Runner) buildStepHTTPClient(
 	}
 	makeCheckRedirect := func(origCheck func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 		return func(req *http.Request, via []*http.Request) error {
+			red.harvestRedirectHopSecrets(req.Response, req)
 			if isAI && (!isSameOriginURL(req.URL, originScheme, originHost) || req.URL.User != nil) {
 				return errors.New("blocked cross-origin or userinfo AI redirect")
 			}
@@ -3566,8 +3627,12 @@ func formatStoredResponseBody(raw []byte, totalSize int, captureTruncated bool, 
 	if totalSize < len(raw) {
 		totalSize = len(raw)
 	}
+	safeCT := contentType
+	if !red.IsOff() {
+		safeCT = sanitizePlaceholderMediaType(contentType)
+	}
 	if isBinaryContentType(contentType) || !utf8.Valid(raw) {
-		return fmt.Sprintf("[binary body: content-type=%q size=%d bytes sha256=%s]", contentType, totalSize, shaHex), "binary_summary", false
+		return fmt.Sprintf("[binary body: content-type=%q size=%d bytes sha256=%s]", safeCT, totalSize, shaHex), "binary_summary", false
 	}
 	text := string(raw)
 	if !red.IsOff() {
@@ -3577,7 +3642,7 @@ func formatStoredResponseBody(raw []byte, totalSize int, captureTruncated bool, 
 			looksStructured := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") ||
 				strings.Contains(ctLower, "json") || strings.Contains(ctLower, "application/x-www-form-urlencoded")
 			if looksStructured && !json.Valid([]byte(trimmed)) {
-				return fmt.Sprintf("[redacted truncated body: content-type=%q captured=%d total=%d bytes sha256=%s]", contentType, len(raw), totalSize, shaHex), "redacted_truncated", true
+				return fmt.Sprintf("[redacted truncated body: content-type=%q captured=%d total=%d bytes sha256=%s]", safeCT, len(raw), totalSize, shaHex), "redacted_truncated", true
 			}
 		}
 		text = red.RedactBody(text, contentType)
@@ -4279,11 +4344,12 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 		}
 
 		var (
-			fileBytes   []byte
-			fileName    string
-			sourceLabel string
-			curlTarget  string
-			relFilePath string
+			fileBytes       []byte
+			wireFileName    string
+			displayFileName string
+			sourceLabel     string
+			curlTarget      string
+			relFilePath     string
 		)
 		if part.UseData {
 			fileBytes = part.Data
@@ -4291,19 +4357,23 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 			if totalUploadBytes > defaultMaxRequestFileBytes {
 				return nil, "", "", nil, nil, newFoxErrf(ErrConfig, "", "upload part %q exceeds total max allowed %d bytes", field, defaultMaxRequestFileBytes)
 			}
-			fileName = strings.TrimSpace(part.FileName)
-			if strings.Contains(fileName, "$") {
-				fileName, err = scope.evalString(fileName)
+			wireFileName = strings.TrimSpace(part.FileName)
+			if strings.Contains(wireFileName, "$") {
+				wireFileName, err = scope.evalString(wireFileName)
 				if err != nil {
 					return nil, "", "", nil, nil, fmt.Errorf("upload part %q filename: %w", field, err)
 				}
 			}
-			if fileName == "" {
-				fileName = "upload.bin"
+			if wireFileName == "" {
+				wireFileName = "upload.bin"
+			}
+			displayFileName = extractSafeBaseFileName(wireFileName)
+			if displayFileName == "" {
+				displayFileName = "upload.bin"
 			}
 			sourceLabel = "in-memory"
-			relFilePath = fileName
-			curlTarget = "@" + fileName
+			relFilePath = displayFileName
+			curlTarget = "@" + displayFileName
 		} else {
 			rawPath := strings.TrimSpace(part.FilePath)
 			if rawPath == "" {
@@ -4326,19 +4396,20 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 				return nil, "", "", nil, nil, fmt.Errorf("upload part %q read %q: %w", field, resolvedPath, err)
 			}
 			totalUploadBytes += int64(len(fileBytes))
-			fileName = strings.TrimSpace(part.FileName)
-			if strings.Contains(fileName, "$") {
-				fileName, err = scope.evalString(fileName)
+			wireFileName = strings.TrimSpace(part.FileName)
+			if strings.Contains(wireFileName, "$") {
+				wireFileName, err = scope.evalString(wireFileName)
 				if err != nil {
 					return nil, "", "", nil, nil, fmt.Errorf("upload part %q filename: %w", field, err)
 				}
 			}
-			if fileName == "" {
-				fileName = filepath.Base(resolvedPath)
+			if wireFileName == "" {
+				wireFileName = filepath.Base(resolvedPath)
 			}
-			// Never expose host absolute paths in reports / cURL commands.
-			if filepath.IsAbs(expandedPath) {
-				relFilePath = filepath.Base(expandedPath)
+			displayFileName = safeReportUploadFileName(wireFileName, resolvedPath)
+			// Never expose host absolute paths (Unix, Windows drive, or UNC) in reports / cURL commands.
+			if filepath.IsAbs(expandedPath) || isCrossPlatformAbsPath(expandedPath) {
+				relFilePath = safeReportUploadFileName("", expandedPath)
 			} else {
 				relFilePath = filepath.ToSlash(expandedPath)
 			}
@@ -4354,11 +4425,11 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 			}
 		}
 		if partCT == "" {
-			partCT = detectUploadMIME(fileName, fileBytes)
+			partCT = detectUploadMIME(wireFileName, fileBytes)
 		}
 
 		hdr := make(textproto.MIMEHeader)
-		hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, escapeMultipartQuote(field), escapeMultipartQuote(fileName)))
+		hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, escapeMultipartQuote(field), escapeMultipartQuote(wireFileName)))
 		hdr.Set("Content-Type", partCT)
 		pw, err := mw.CreatePart(hdr)
 		if err != nil {
@@ -4370,13 +4441,13 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 		sum := sha256.Sum256(fileBytes)
 		summaryLines = append(summaryLines, fmt.Sprintf(
 			"-- file  %q: filename=%q content-type=%q size=%d bytes sha256=%s (source=%s)",
-			field, fileName, partCT, len(fileBytes), hex.EncodeToString(sum[:]), sourceLabel,
+			field, displayFileName, partCT, len(fileBytes), hex.EncodeToString(sum[:]), sourceLabel,
 		))
 		curlForms = append(curlForms, fmt.Sprintf("%s=%s;type=%s", field, curlTarget, partCT))
 		fields = append(fields, MultipartFieldRecord{
 			Name:        field,
 			FilePath:    relFilePath,
-			FileName:    fileName,
+			FileName:    displayFileName,
 			ContentType: partCT,
 			IsFile:      true,
 		})
@@ -4610,6 +4681,12 @@ func (r *Runner) envConfigError() error {
 	}
 	if r.envReportFmtErr != nil {
 		return newFoxErrf(ErrConfig, "", "invalid FOX_REPORT_FORMAT: %v", r.envReportFmtErr)
+	}
+	if r.envJUnitDetailErr != nil {
+		return newFoxErrf(ErrConfig, "", "invalid FOX_JUNIT_HTTP_DETAIL: %v", r.envJUnitDetailErr)
+	}
+	if r.junitDetailErr != nil {
+		return r.junitDetailErr
 	}
 	return nil
 }
