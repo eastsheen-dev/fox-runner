@@ -1819,3 +1819,172 @@ func TestHarR4FailClosedAndCompatibilityRegressions(t *testing.T) {
 		}
 	})
 }
+
+// P0-01: multipart HTTP response bodies are pre-parsed into harText.parts
+// (leaving Text.raw empty). Their sensitive and identity fields must still be
+// harvested so that later records echoing them never leak plaintext.
+func TestHarMultipartResponseSecretAndIdentityHarvest(t *testing.T) {
+	runHAR := func(t *testing.T, har string) (int, string, string) {
+		t.Helper()
+		d := t.TempDir()
+		in := file(t, d, "in.har", har)
+		outDir := filepath.Join(d, "out")
+		args := []string{"har2ir", "--redact", "strict", "--in", in, "--out", filepath.Join(outDir, "ir.json"), "--emit-draft", filepath.Join(outDir, "draft.yaml")}
+		if rootfile.SupportsAtomicWrite {
+			args = append(args, "--emit-schemas", filepath.Join(outDir, "schemas"))
+		}
+		var log bytes.Buffer
+		code := Main(args, &log, &log)
+		return code, outDir, log.String()
+	}
+	respEntry := func(path, mimeType, encoding, text string) string {
+		content := map[string]any{"mimeType": mimeType, "text": text}
+		if encoding != "" {
+			content["encoding"] = encoding
+		}
+		c, _ := json.Marshal(content)
+		return fmt.Sprintf(`{"request":{"method":"GET","url":"https://echo.invalid%s"},"response":{"status":200,"content":%s}}`, path, c)
+	}
+	// Downstream record echoes every secret as a JSON key in both the request
+	// body and the response body.
+	withEcho := func(first string, secrets ...string) string {
+		m := map[string]any{"safe_ok": 1}
+		for _, s := range secrets {
+			m["user_"+s] = true
+		}
+		payload, _ := json.Marshal(m)
+		second := fmt.Sprintf(`{"request":{"method":"POST","url":"https://echo.invalid/next","postData":{"mimeType":"application/json","text":%q}},"response":{"status":200,"content":{"mimeType":"application/json","text":%q}}}`, string(payload), string(payload))
+		return capture(first, second)
+	}
+	part := func(name, value string) string {
+		return "--AA\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n"
+	}
+	const closing = "--AA--\r\n"
+	assertClean := func(t *testing.T, code int, outDir, diag string) {
+		t.Helper()
+		if code != 0 {
+			t.Fatalf("expected clean conversion, got code=%d diag=%s", code, diag)
+		}
+		if strings.Contains(diag, "CREDMARK") {
+			t.Fatalf("diagnostics leaked CREDMARK: %s", diag)
+		}
+		sawSafe := false
+		sawSchema := false
+		err := filepath.Walk(outDir, func(p string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return err
+			}
+			b, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			if bytes.Contains(b, []byte("CREDMARK")) {
+				t.Errorf("artifact %s leaked CREDMARK:\n%s", filepath.Base(p), string(b))
+			}
+			if filepath.Base(p) == "ir.json" && bytes.Contains(b, []byte("safe_ok")) {
+				sawSafe = true
+			}
+			if strings.HasSuffix(p, ".schema.json") {
+				sawSchema = true
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sawSafe {
+			t.Error("ir.json lost the non-sensitive safe_ok field")
+		}
+		for _, name := range []string{"ir.json", "draft.yaml"} {
+			if _, err := os.Stat(filepath.Join(outDir, name)); err != nil {
+				t.Errorf("missing artifact %s: %v", name, err)
+			}
+		}
+		if rootfile.SupportsAtomicWrite && !sawSchema {
+			t.Error("expected --emit-schemas baselines")
+		}
+	}
+	assertRejected := func(t *testing.T, code int, outDir, diag string) {
+		t.Helper()
+		if code != 1 {
+			t.Fatalf("expected exit code 1, got code=%d diag=%s", code, diag)
+		}
+		if strings.Contains(diag, "CREDMARK") {
+			t.Fatalf("diagnostics leaked CREDMARK: %s", diag)
+		}
+		if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+			t.Fatalf("unexpected output directory on rejected input: %v", err)
+		}
+	}
+
+	t.Run("small_84b_response", func(t *testing.T) {
+		body := part("password", "CREDMARK_RESP_SM") + closing
+		if len(body) > 100 {
+			t.Fatalf("fixture too large: %d", len(body))
+		}
+		code, outDir, diag := runHAR(t, withEcho(respEntry("/sm", "multipart/form-data; boundary=AA", "", body), "CREDMARK_RESP_SM"))
+		assertClean(t, code, outDir, diag)
+	})
+
+	t.Run("streaming_1600b_repeated_and_nested", func(t *testing.T) {
+		body := part("password", "CREDMARK_RESP_OLD") +
+			part("padding", strings.Repeat("p", 1400)) +
+			part("password", "ordinary_later_value") +
+			part("info", `{"access_token":"CREDMARK_RESP_NTOK","user_id":"CREDMARK_RESP_UID"}`) +
+			closing
+		if len(body) < 1600 {
+			t.Fatalf("fixture too small: %d", len(body))
+		}
+		for _, mt := range []string{"multipart/form-data; boundary=AA", "text/plain"} {
+			t.Run(strings.ReplaceAll(strings.TrimSuffix(strings.Fields(mt)[0], ";"), "/", "_"), func(t *testing.T) {
+				code, outDir, diag := runHAR(t, withEcho(respEntry("/stream", mt, "", body), "CREDMARK_RESP_OLD", "CREDMARK_RESP_NTOK", "CREDMARK_RESP_UID"))
+				assertClean(t, code, outDir, diag)
+			})
+		}
+	})
+
+	t.Run("large_binary_attachment_plus_secret", func(t *testing.T) {
+		bin := make([]byte, 300<<10)
+		for i := range bin {
+			bin[i] = byte(i*7 + 3)
+		}
+		body := "--AA\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n" +
+			string(bin) + "\r\n" + part("password", "CREDMARK_RESP_BIG") + closing
+		code, outDir, diag := runHAR(t, withEcho(respEntry("/big", "multipart/form-data; boundary=AA", "", body), "CREDMARK_RESP_BIG"))
+		assertClean(t, code, outDir, diag)
+	})
+
+	t.Run("preamble_and_base64_response", func(t *testing.T) {
+		raw := "This is the RFC 2046 preamble.\r\n" + part("password", "CREDMARK_RESP_PRE") + closing + "epilogue\r\n"
+		for _, tc := range []struct{ name, encoding, text string }{
+			{"plain", "", raw},
+			{"base64", "base64", base64.StdEncoding.EncodeToString([]byte(raw))},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, outDir, diag := runHAR(t, withEcho(respEntry("/pre", "multipart/form-data; boundary=AA", tc.encoding, tc.text), "CREDMARK_RESP_PRE"))
+				assertClean(t, code, outDir, diag)
+			})
+		}
+	})
+
+	t.Run("fail_closed_malformed_responses", func(t *testing.T) {
+		for _, tc := range []struct{ name, mimeType, text string }{
+			{"truncated_no_closing", "multipart/form-data; boundary=AA", part("password", "CREDMARK_RESP_TR")},
+			{"second_open_then_eof", "multipart/form-data; boundary=AA", part("ok", "1") + "--AA\r\n"},
+			{"boundary_mismatch", "multipart/form-data; boundary=BB", part("password", "CREDMARK_RESP_MM") + closing},
+			{"preamble_truncated", "multipart/form-data; boundary=AA", "preamble\r\n" + part("password", "CREDMARK_RESP_PT")},
+			{"oversized_text_field", "multipart/form-data; boundary=AA", part("password", "CREDMARK_RESP_OV"+strings.Repeat("x", maxString+16)) + closing},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, outDir, diag := runHAR(t, withEcho(respEntry("/bad", tc.mimeType, "", tc.text), "CREDMARK_RESP_TR", "CREDMARK_RESP_MM", "CREDMARK_RESP_PT", "CREDMARK_RESP_OV"))
+				assertRejected(t, code, outDir, diag)
+			})
+		}
+	})
+
+	t.Run("html_doc_with_multipart_example_not_rejected", func(t *testing.T) {
+		html := "<html><body><pre>\n--AA\nContent-Disposition: form-data; name=\"password\"\n\nexample\n</pre></body></html>"
+		code, outDir, diag := runHAR(t, withEcho(respEntry("/doc", "text/html", "", html)))
+		assertClean(t, code, outDir, diag)
+	})
+}

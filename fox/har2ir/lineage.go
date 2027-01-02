@@ -344,6 +344,16 @@ func observeCredentials(xs []*exchange) func(string) bool {
 				visit(pv, priv, 0)
 			}
 		}
+		// Multipart response fields (pre-parsed, so absent from rawRespBody).
+		for k, vals := range x.rawRespParamValues {
+			priv := isPrivate(k)
+			for _, pv := range vals {
+				visit(pv, priv, 0)
+				if !priv && strings.HasPrefix(strings.TrimSpace(pv), "<") {
+					fox.HarvestRawBodySecrets(pv, "application/xml", isPrivate, add)
+				}
+			}
+		}
 		for _, cv := range x.rawCookieValues {
 			add(cv)
 		}
@@ -492,6 +502,15 @@ func observeIdentityKeys(xs []*exchange) func(string) bool {
 			idKey := fox.IsIdentityFieldName(k)
 			for _, pv := range vals {
 				visit(pv, idKey, 0)
+			}
+		}
+		for k, vals := range x.rawRespParamValues {
+			idKey := fox.IsIdentityFieldName(k)
+			for _, pv := range vals {
+				visit(pv, idKey, 0)
+				if !idKey && strings.HasPrefix(strings.TrimSpace(pv), "<") {
+					fox.HarvestRawBodySecrets(pv, "application/xml", fox.IsIdentityFieldName, add)
+				}
 			}
 		}
 		for _, v := range []any{x.query, x.form, x.body, x.response} {

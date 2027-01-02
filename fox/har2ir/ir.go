@@ -109,6 +109,7 @@ type exchange struct {
 	allReqHeaders                map[string][]string
 	allRespHeaders               map[string][]string
 	rawParamValues               map[string][]string
+	rawRespParamValues           map[string][]string
 	rawCookieValues              []string
 	respHeaders                  map[string][]string
 	query, form                  map[string]any
@@ -411,11 +412,7 @@ func prepareHARBody(e *entry) error {
 	if b.Text.Malformed || e.Response.Content.Text.Malformed {
 		return errIncompleteMultipart
 	}
-	if e.Response.Content.Text.Oversized {
-		if !canSkipOversizedBinaryResponse(e) {
-			return errors.New("HAR response exceeds secret scan limit")
-		}
-	} else if _, err := decodeHarBodyText(e.Response.Content); err != nil {
+	if err := prepareHARResponseBody(e); err != nil {
 		return err
 	}
 	if b.MimeType == "" {
@@ -436,17 +433,63 @@ func prepareHARBody(e *entry) error {
 	if decErr != nil {
 		return decErr
 	}
-	if kind == "multipart/form-data" && (err != nil || (b.Text.raw != "" && raw == "")) {
+	if strings.HasPrefix(kind, "multipart/") && (err != nil || (b.Text.raw != "" && raw == "")) {
 		return errIncompleteMultipart
 	}
 	if raw == "" {
 		// Standard HAR can represent a form solely as postData.params.
 		return nil
 	}
-	if kind != "multipart/form-data" && !looksLikeHARMultipart(raw) {
+	if !strings.HasPrefix(kind, "multipart/") && !looksLikeHARMultipart(raw) {
 		return nil
 	}
 	b.Text.parts, err = splitMultipartWithBoundary(strings.NewReader(raw), params["boundary"])
+	return err
+}
+
+// prepareHARResponseBody applies the request-side multipart validation to the
+// response body symmetrically, so multipart response fields can be harvested
+// for secrets and identities before any record is emitted.
+func prepareHARResponseBody(e *entry) error {
+	rc := &e.Response.Content
+	if rc.Text.Oversized {
+		if !canSkipOversizedBinaryResponse(e) {
+			return errors.New("HAR response exceeds secret scan limit")
+		}
+		// Opaque binary: no text to scan.
+		return nil
+	}
+	if rc.MimeType == "" {
+		for _, h := range e.Response.Headers {
+			if strings.EqualFold(strings.TrimSpace(h.Name), "Content-Type") {
+				rc.MimeType = h.Value
+			}
+		}
+	}
+	rKind, rParams, rErr := mime.ParseMediaType(rc.MimeType)
+	if rc.Text.Boundary != "" {
+		if expected := rParams["boundary"]; expected != "" && expected != rc.Text.Boundary {
+			return errIncompleteMultipart
+		}
+		return nil
+	}
+	respRaw, rDecErr := decodeHarBodyText(*rc)
+	if rDecErr != nil {
+		return rDecErr
+	}
+	isMultipart := strings.HasPrefix(rKind, "multipart/")
+	if isMultipart && (rErr != nil || (rc.Text.raw != "" && respRaw == "")) {
+		return errIncompleteMultipart
+	}
+	if respRaw == "" {
+		return nil
+	}
+	// HTML/XML documents may quote multipart examples (e.g. inside <pre>).
+	if !isMultipart && (strings.HasPrefix(strings.TrimSpace(respRaw), "<") || !looksLikeHARMultipart(respRaw)) {
+		return nil
+	}
+	var err error
+	rc.Text.parts, err = splitMultipartWithBoundary(strings.NewReader(respRaw), rParams["boundary"])
 	return err
 }
 
@@ -460,23 +503,24 @@ func parseEntry(e *entry, opts Options) *exchange {
 	rawParams := map[string][]string{}
 	recordRawParams(rawParams, rawURLQuery, req.QueryString)
 	x := &exchange{
-		when:            parseTime(e.StartedDateTime),
-		id:              e.MetaData.ID,
-		method:          method,
-		host:            strings.ToLower(u.Host),
-		path:            u.EscapedPath(),
-		rawURL:          req.URL,
-		redirectURL:     e.Response.RedirectURL,
-		headers:         map[string]string{},
-		rawHeaderValues: map[string][]string{},
-		allReqHeaders:   map[string][]string{},
-		allRespHeaders:  map[string][]string{},
-		rawParamValues:  rawParams,
-		cookies:         map[string]string{},
-		setCookies:      map[string]string{},
-		respHeaders:     map[string][]string{},
-		status:          e.Response.Status,
-		query:           values(rawURLQuery, req.QueryString),
+		when:               parseTime(e.StartedDateTime),
+		id:                 e.MetaData.ID,
+		method:             method,
+		host:               strings.ToLower(u.Host),
+		path:               u.EscapedPath(),
+		rawURL:             req.URL,
+		redirectURL:        e.Response.RedirectURL,
+		headers:            map[string]string{},
+		rawHeaderValues:    map[string][]string{},
+		allReqHeaders:      map[string][]string{},
+		allRespHeaders:     map[string][]string{},
+		rawParamValues:     rawParams,
+		rawRespParamValues: map[string][]string{},
+		cookies:            map[string]string{},
+		setCookies:         map[string]string{},
+		respHeaders:        map[string][]string{},
+		status:             e.Response.Status,
+		query:              values(rawURLQuery, req.QueryString),
 	}
 	if x.path == "" {
 		x.path = "/"
@@ -578,6 +622,18 @@ func parseEntry(e *entry, opts Options) *exchange {
 			x.headers["Content-Type"] = kind
 		}
 	}
+	// Response multipart fields feed only secret/identity harvesting; they
+	// never shape the request structure (x.form).
+	rcParts := e.Response.Content.Text.parts
+	for k, v := range rcParts.Fields {
+		if len(rcParts.RawFields[k]) == 0 {
+			x.rawRespParamValues[k] = append(x.rawRespParamValues[k], v)
+		}
+	}
+	for k, vs := range rcParts.RawFields {
+		x.rawRespParamValues[k] = append(x.rawRespParamValues[k], vs...)
+	}
+	recordRawParams(x.rawRespParamValues, nil, e.Response.Content.Params)
 	x.response, x.responseIsJSON = parseContentWithKind(e.Response.Content, true)
 	// Compare actual request semantics before replacing IDs with templates.
 	// Never collapse uploads or distinct opaque writes.
