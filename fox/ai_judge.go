@@ -3,11 +3,13 @@ package fox
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1007,11 +1009,8 @@ func buildAIJudgeChatPayload(stepName string, judge *AIJudge, prov resolvedAIPro
 	return bytes.TrimRight(out.Bytes(), "\n"), nil
 }
 
-func caseContainsAIStep(tc ITestCase, depth int) bool {
-	if tc == nil || depth > 32 {
-		return false
-	}
-	for _, st := range tc.GetSteps() {
+func stepsMayContainAIOrSubCase(steps []IStep) bool {
+	for _, st := range steps {
 		if st == nil {
 			continue
 		}
@@ -1019,29 +1018,81 @@ func caseContainsAIStep(tc ITestCase, depth int) bool {
 		if sp == nil {
 			continue
 		}
-		if sp.aiProvider != "" {
+		if sp.aiProvider != "" || (sp.stepType == StepTypeTestCase && sp.refCase != nil) {
 			return true
-		}
-		if sp.stepType == StepTypeTestCase && sp.refCase != nil {
-			if caseContainsAIStep(sp.refCase, depth+1) {
-				return true
-			}
 		}
 	}
 	return false
 }
 
 // preflightValidateAISteps fails fast with ErrConfig before sending business HTTP
-// requests when AI Judge is enabled for this case (or a referenced sub-case) and
-// a required provider `api_key`, `base_url`, or static `.md`/`.txt` rubric file is missing.
-func preflightValidateAISteps(tc ITestCase, cfg *Config, scope *varScope, depth int) error {
-	if tc == nil || depth > 32 {
+// requests when AI Judge is enabled for this case (or a statically admitted
+// referenced sub-case) and a required provider `api_key`, `base_url`, or static
+// `.md`/`.txt` rubric file is missing. Sub-case GetSteps() is invoked ONLY when
+// step-level When conditions can be statically proven true; any sub-case whose
+// When condition depends on preceding runtime extractions, hooks, dynamic steps,
+// or runtime parameter rows is deferred until r.runCase executes after When passes.
+func preflightValidateAISteps(steps []IStep, cfg *Config, scope *varScope, depth int) error {
+	if len(steps) == 0 || depth > 32 {
 		return nil
 	}
-	if !caseContainsAIStep(tc, depth) {
+	if !stepsMayContainAIOrSubCase(steps) {
 		return nil
 	}
-	for _, st := range tc.GetSteps() {
+
+	taintedVars := make(map[string]bool)
+	allSessionTainted := false
+	if scope != nil {
+		allSessionTainted = scope.preflightAllSessionTainted
+		for k := range scope.preflightTaintedVars {
+			taintedVars[k] = true
+		}
+	}
+
+	noteStepRuntimeTaints := func(spItem *stepSpec, whenSkipped bool) {
+		if spItem == nil {
+			return
+		}
+		if whenSkipped {
+			// Skipped or omitted steps still bind default values for optional and AI extractions via bindOmittedStepDefaults.
+			for _, ex := range spItem.extractions {
+				if ex.varName == "" {
+					continue
+				}
+				isAIExtract := ex.kind == extractAIScore || ex.kind == extractAIDecision || ex.kind == extractAIReason
+				if ex.optional || spItem.aiProvider != "" || isAIExtract {
+					taintedVars[ex.varName] = true
+				}
+			}
+			return
+		}
+		if len(spItem.setupHooks) > 0 || len(spItem.teardownHooks) > 0 || spItem.stepType == StepTypeDynamic {
+			allSessionTainted = true
+		}
+		for _, ex := range spItem.extractions {
+			if ex.varName != "" {
+				taintedVars[ex.varName] = true
+			}
+		}
+		for k := range spItem.sessionVars {
+			taintedVars[k] = true
+		}
+		if spItem.stepType == StepTypeTestCase && spItem.refCase != nil {
+			exports := spItem.exportVars
+			if len(exports) == 0 {
+				if subCfg := spItem.refCase.GetConfig(); subCfg != nil {
+					exports = subCfg.Export
+				}
+			}
+			for _, expName := range exports {
+				if expName != "" {
+					taintedVars[expName] = true
+				}
+			}
+		}
+	}
+
+	for _, st := range steps {
 		if st == nil {
 			continue
 		}
@@ -1052,26 +1103,53 @@ func preflightValidateAISteps(tc ITestCase, cfg *Config, scope *varScope, depth 
 		if sp.configErr != nil {
 			return wrapFoxErr(ErrConfig, sp.name, sp.configErr)
 		}
-		if sp.aiProvider == "" && (sp.stepType != StepTypeTestCase || !caseContainsAIStep(sp.refCase, depth+1)) {
+		if sp.aiProvider == "" && (sp.stepType != StepTypeTestCase || sp.refCase == nil) {
+			if sp.hasParameters {
+				noteStepRuntimeTaints(sp, false)
+				continue
+			}
+			probeScope := cloneScopeForPreflightStepWithTaint(scope, cfg, sp, taintedVars, allSessionTainted)
+			staticallySkipped := false
+			if sp.when != nil {
+				whenOK, _, wErr := evaluateWhenConditionSafe(sp.name, sp.when, probeScope, nil)
+				if wErr == nil && !whenOK {
+					staticallySkipped = true
+				}
+			}
+			noteStepRuntimeTaints(sp, staticallySkipped)
 			continue
 		}
 
-		checkOneStep := func(spItem *stepSpec) error {
-			stepScope := cloneScopeForPreflightStep(scope, cfg, spItem)
+		checkOneStep := func(spItem *stepSpec, unresolvedStepParams bool) error {
+			stepScope := cloneScopeForPreflightStepWithTaint(scope, cfg, spItem, taintedVars, allSessionTainted || unresolvedStepParams)
 			if spItem.when != nil {
 				whenOK, _, wErr := evaluateWhenConditionSafe(spItem.name, spItem.when, stepScope, nil)
-				if wErr != nil || !whenOK {
+				if wErr != nil {
+					// Includes errWhenDeferredPreflight: runtime-dependent When guard
+					// must NOT invoke spItem.refCase.GetSteps() during preflight.
+					noteStepRuntimeTaints(spItem, false)
+					return nil
+				}
+				if !whenOK {
+					noteStepRuntimeTaints(spItem, true)
 					return nil
 				}
 			}
+			noteStepRuntimeTaints(spItem, false)
 
 			if spItem.aiProvider != "" {
 				enabled, err := isAIStepEnabled(spItem.aiProvider, cfg, stepScope)
 				if err != nil {
+					if errors.Is(err, errWhenDeferredPreflight) {
+						return nil
+					}
 					return wrapFoxErr(ErrConfig, spItem.name, err)
 				}
 				if enabled {
 					if _, err := resolveEffectiveAIProvider(spItem.name, spItem.aiProvider, cfg, stepScope); err != nil {
+						if errors.Is(err, errWhenDeferredPreflight) {
+							return nil
+						}
 						return err
 					}
 					if spItem.aiJudge != nil {
@@ -1086,21 +1164,62 @@ func preflightValidateAISteps(tc ITestCase, cfg *Config, scope *varScope, depth 
 			}
 			if spItem.stepType == StepTypeTestCase && spItem.refCase != nil {
 				subCfg := spItem.refCase.GetConfig()
+				if subCfg == nil {
+					subCfg = NewConfig("")
+				}
 				subScope := stepScope
 				if stepScope != nil {
+					isolated := (subCfg != nil && subCfg.IsolatedScope) || IsSubCaseIsolationEnabled()
 					explicitVars := make(map[string]any, len(spItem.literalRowVars)+len(spItem.variables))
+					subTainted := make(map[string]bool)
+					subAllTainted := unresolvedStepParams
+					if !isolated {
+						if stepScope.preflightAllSessionTainted {
+							subAllTainted = true
+						}
+						for k := range stepScope.preflightTaintedVars {
+							subTainted[k] = true
+						}
+						if !unresolvedStepParams {
+							// Sub-case local Variables and OptionalInputs shield parent session/config taints unless explicitly passed or RequiredInputs.
+							reqSet := make(map[string]bool, len(subCfg.RequiredInputs))
+							for _, req := range subCfg.RequiredInputs {
+								reqSet[req] = true
+							}
+							for k := range subCfg.Variables {
+								if !reqSet[k] {
+									delete(subTainted, k)
+								}
+							}
+							for k := range subCfg.OptionalInputs {
+								delete(subTainted, k)
+							}
+						}
+					}
 					for k := range spItem.literalRowVars {
 						if v, ok := stepScope.step[k]; ok {
 							explicitVars[k] = v
+							if !unresolvedStepParams {
+								delete(subTainted, k)
+							}
 						}
 					}
 					for k := range spItem.variables {
-						if v, ok := stepScope.step[k]; ok {
-							explicitVars[k] = v
+						if stepScope.preflightStaticStepVars[k] {
+							if v, ok := stepScope.step[k]; ok {
+								explicitVars[k] = v
+								if !unresolvedStepParams {
+									delete(subTainted, k)
+								}
+							}
+						} else {
+							subTainted[k] = true
 						}
 					}
 					subScope = stepScope.cloneForSubCase(explicitVars, subCfg)
 					subScope.inPreflight = true
+					subScope.preflightTaintedVars = subTainted
+					subScope.preflightAllSessionTainted = subAllTainted
 					subScope.aiProviders = effectiveCaseAIProviders(cfg, stepScope)
 					for _, cf := range subCfg.ConfigFiles {
 						if raw, err := subScope.loadJSONFileBytes(cf); err == nil {
@@ -1120,10 +1239,10 @@ func preflightValidateAISteps(tc ITestCase, cfg *Config, scope *varScope, depth 
 							}
 						}
 					}
-					_ = subScope.setConfigVars(subCfg.Variables)
+					resolvePreflightConfigVarsWithTaint(subScope, subCfg.Variables)
 					subScope.aiProviders = effectiveCaseAIProviders(subCfg, subScope)
 				}
-				if err := preflightValidateAISteps(spItem.refCase, subCfg, subScope, depth+1); err != nil {
+				if err := preflightValidateAISteps(spItem.refCase.GetSteps(), subCfg, subScope, depth+1); err != nil {
 					return err
 				}
 			}
@@ -1131,54 +1250,126 @@ func preflightValidateAISteps(tc ITestCase, cfg *Config, scope *varScope, depth 
 		}
 
 		if sp.aiProvider != "" && scope != nil {
-			if enabled, err := aiStepEnabledBeforeInputs(sp, cfg, scope); err == nil && !enabled {
+			probeScope := cloneScopeForPreflightStepWithTaint(scope, cfg, sp, taintedVars, allSessionTainted)
+			if enabled, err := aiStepEnabledBeforeInputs(sp, cfg, probeScope); err == nil && !enabled {
+				noteStepRuntimeTaints(sp, true)
 				continue
 			}
 		}
 		if sp.hasParameters && scope != nil {
-			baseProbe := cloneScopeForPreflightStep(scope, cfg, sp)
+			baseProbe := cloneScopeForPreflightStepWithTaint(scope, cfg, sp, taintedVars, allSessionTainted)
 			rawStepParams := sp.rawParameters
+			paramsTainted := false
 			if rawStr, ok := rawStepParams.(string); ok {
-				if expanded, expErr := baseProbe.expandPathExpr(rawStr); expErr == nil {
+				expanded, expErr := baseProbe.expandPathExpr(rawStr)
+				if expErr != nil {
+					paramsTainted = true
+				} else {
 					rawStepParams = expanded
 				}
 			}
-			if rows, _, pErr := resolveParametersSpecWithScope(rawStepParams, baseProbe, "", baseProbe.baseDir, baseProbe.allowedRoot); pErr == nil && len(rows) > 0 {
-				for _, row := range rows {
-					childSpec := sp.forParameterRow(row)
-					if err := checkOneStep(&childSpec); err != nil {
-						return err
+			if !paramsTainted {
+				if rows, _, pErr := resolveParametersSpecWithScope(rawStepParams, baseProbe, "", baseProbe.baseDir, baseProbe.allowedRoot); pErr == nil && len(rows) > 0 {
+					for _, row := range rows {
+						childSpec := sp.forParameterRow(row)
+						if err := checkOneStep(&childSpec, false); err != nil {
+							return err
+						}
 					}
+					continue
 				}
-				continue
 			}
+			// Parameter source depends on runtime variables or unresolved dynamic rows:
+			// treat unbound variables as runtime-indeterminate during preflight.
+			if err := checkOneStep(sp, true); err != nil {
+				return err
+			}
+			continue
 		}
 
-		if err := checkOneStep(sp); err != nil {
+		if err := checkOneStep(sp, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func resolvePreflightConfigVarsWithTaint(cp *varScope, vars map[string]any) {
+	if cp == nil || len(vars) == 0 {
+		return
+	}
+	if cp.preflightTaintedVars == nil {
+		cp.preflightTaintedVars = make(map[string]bool)
+	}
+	pending := make([]string, 0, len(vars))
+	pendingSet := make(map[string]bool, len(vars))
+	for k := range vars {
+		pending = append(pending, k)
+		pendingSet[k] = true
+	}
+	slices.Sort(pending)
+	cp.pendingKeys = pendingSet
+	for len(pending) > 0 {
+		var next []string
+		progressed := false
+		for _, k := range pending {
+			cp.evaluatingKey = k
+			ev, err := cp.evalValue(vars[k])
+			if err != nil {
+				next = append(next, k)
+				continue
+			}
+			cp.config[k] = ev
+			if _, shadowedInSession := cp.session[k]; !shadowedInSession && !cp.preflightAllSessionTainted {
+				delete(cp.preflightTaintedVars, k)
+			}
+			delete(pendingSet, k)
+			progressed = true
+		}
+		if !progressed {
+			for _, unresolved := range next {
+				cp.preflightTaintedVars[unresolved] = true
+			}
+			break
+		}
+		pending = next
+	}
+	cp.pendingKeys = nil
+	cp.evaluatingKey = ""
+}
+
 func cloneScopeForPreflightStep(scope *varScope, cfg *Config, sp *stepSpec) *varScope {
+	return cloneScopeForPreflightStepWithTaint(scope, cfg, sp, nil, false)
+}
+
+func cloneScopeForPreflightStepWithTaint(scope *varScope, cfg *Config, sp *stepSpec, taintedVars map[string]bool, allSessionTainted bool) *varScope {
 	if scope == nil {
 		return nil
 	}
+	taintedCopy := make(map[string]bool, len(taintedVars))
+	for k, v := range taintedVars {
+		if v {
+			taintedCopy[k] = true
+		}
+	}
+	staticStepVars := make(map[string]bool, len(sp.literalRowVars)+len(sp.variables))
 	cp := &varScope{
-		envName:     scope.envName,
-		runID:       scope.runID,
-		baseDir:     scope.baseDir,
-		allowedRoot: scope.allowedRoot,
-		dotenv:      scope.dotenv,
-		dotenvDir:   scope.dotenvDir,
-		jsonFiles:   append([]loadedJSONFile(nil), scope.jsonFiles...),
-		config:      make(map[string]any, len(scope.config)),
-		session:     make(map[string]any, len(scope.session)),
-		step:        make(map[string]any, len(scope.step)+len(sp.literalRowVars)+len(sp.variables)),
-		platform:    make(map[string]any, len(scope.platform)),
-		aiProviders: effectiveCaseAIProviders(cfg, scope),
-		inPreflight: true,
+		envName:                    scope.envName,
+		runID:                      scope.runID,
+		baseDir:                    scope.baseDir,
+		allowedRoot:                scope.allowedRoot,
+		dotenv:                     scope.dotenv,
+		dotenvDir:                  scope.dotenvDir,
+		jsonFiles:                  append([]loadedJSONFile(nil), scope.jsonFiles...),
+		config:                     make(map[string]any, len(scope.config)),
+		session:                    make(map[string]any, len(scope.session)),
+		step:                       make(map[string]any, len(scope.step)+len(sp.literalRowVars)+len(sp.variables)),
+		platform:                   make(map[string]any, len(scope.platform)),
+		aiProviders:                effectiveCaseAIProviders(cfg, scope),
+		inPreflight:                true,
+		preflightTaintedVars:       taintedCopy,
+		preflightAllSessionTainted: allSessionTainted,
+		preflightStaticStepVars:    staticStepVars,
 	}
 	for k, v := range scope.config {
 		cp.config[k] = v
@@ -1194,10 +1385,50 @@ func cloneScopeForPreflightStep(scope *varScope, cfg *Config, sp *stepSpec) *var
 	}
 	for k, v := range sp.literalRowVars {
 		cp.step[k] = deepCloneValue(v)
+		staticStepVars[k] = true
+		delete(taintedCopy, k)
 	}
-	// Keep the deterministic subset that resolves without preceding HTTP
-	// outputs. Unresolved business inputs are evaluated at execution time.
-	_ = cp.evalMapMultiPass(sp.variables, cp.step, "preflight variable")
+	// Resolve step-local variables deterministically across passes: any entry
+	// that resolves without touching a runtime-tainted variable is marked static;
+	// any entry whose expression depends on a tainted/missing runtime variable is
+	// itself marked tainted so When predicates referencing it defer until runtime.
+	if len(sp.variables) > 0 {
+		pending := make([]string, 0, len(sp.variables))
+		pendingSet := make(map[string]bool, len(sp.variables))
+		for k := range sp.variables {
+			pending = append(pending, k)
+			pendingSet[k] = true
+		}
+		slices.Sort(pending)
+		cp.pendingKeys = pendingSet
+		for len(pending) > 0 {
+			var next []string
+			progressed := false
+			for _, k := range pending {
+				cp.evaluatingKey = k
+				ev, err := cp.evalValue(sp.variables[k])
+				if err != nil {
+					next = append(next, k)
+					continue
+				}
+				cp.step[k] = ev
+				staticStepVars[k] = true
+				delete(taintedCopy, k)
+				delete(pendingSet, k)
+				progressed = true
+			}
+			if !progressed {
+				for _, unresolved := range next {
+					delete(staticStepVars, unresolved)
+					taintedCopy[unresolved] = true
+				}
+				break
+			}
+			pending = next
+		}
+		cp.pendingKeys = nil
+		cp.evaluatingKey = ""
+	}
 	return cp
 }
 

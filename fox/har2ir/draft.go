@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path"
+	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -12,6 +14,25 @@ import (
 // Draft returns a loadable skeleton. The base URL is deliberately inert:
 // a reviewer must choose the intended environment before running the case.
 func (ir *IR) Draft() ([]byte, error) {
+	raw, _, err := ir.draftInternal("", false)
+	return raw, err
+}
+
+// DraftWithSchemas returns a loadable fox YAML skeleton wired with schema_drift
+// assertions alongside a map of baseline filename -> canonical JSON bytes
+// (containing only structural field names and JSON types, zero response values).
+// Requires Convert to have been run with Options.InferSchemas = true.
+// schemaRefDir is the directory prefix used inside the YAML case to reference
+// each emitted baseline file (e.g. "schemas").
+func (ir *IR) DraftWithSchemas(schemaRefDir string) ([]byte, map[string][]byte, error) {
+	if !ir.schemasInferred {
+		return nil, nil, errors.New("set Options.InferSchemas = true in Convert before calling DraftWithSchemas")
+	}
+	return ir.draftInternal(schemaRefDir, true)
+}
+
+func (ir *IR) draftInternal(schemaRefDir string, emitSchemas bool) ([]byte, map[string][]byte, error) {
+	schemas := map[string][]byte{}
 	cfg := map[string]any{"name": "Reviewed capture", "base_url": "https://example.invalid"}
 	if len(ir.CommonHeaders) > 0 {
 		cfg["headers"] = ir.CommonHeaders
@@ -49,6 +70,29 @@ func (ir *IR) Draft() ([]byte, error) {
 					notes = append(notes, "TODO(foxgen): bind "+h.Field+" from "+h.Suggestion)
 				}
 			}
+			var emittedRefPath string
+			if emitSchemas {
+				if s.responseSchemaErr != nil {
+					return nil, nil, errors.New("cannot infer response schema within safety limits")
+				}
+				if s.responseSchema != nil {
+					safeMethod := strings.Trim(unsafeName.ReplaceAllString(strings.ToLower(s.Method), "_"), "_")
+					if safeMethod == "" {
+						safeMethod = "http"
+					}
+					fileName := fmt.Sprintf("flow_%d_step_%d_%s.schema.json", n+1, j+1, safeMethod)
+					rawSchema, sErr := s.responseSchema.MarshalCanonical()
+					if sErr != nil {
+						return nil, nil, errors.New("cannot encode response schema")
+					}
+					schemas[fileName] = rawSchema
+					emittedRefPath = fileName
+					cleanDir := strings.TrimSpace(filepath.ToSlash(schemaRefDir))
+					if cleanDir != "" && cleanDir != "." {
+						emittedRefPath = path.Join(cleanDir, fileName)
+					}
+				}
+			}
 			if sub := s.MatchedSubcase; sub != nil {
 				step["testcase"] = sub.ID
 				if len(sub.Exports) > 0 {
@@ -56,6 +100,9 @@ func (ir *IR) Draft() ([]byte, error) {
 				}
 				if len(sub.RequireVars) > 0 {
 					notes = append(notes, "TODO(foxgen): bind required inputs "+strings.Join(sub.RequireVars, ", "))
+				}
+				if emittedRefPath != "" {
+					notes = append(notes, "TODO(foxgen): attach schema_drift baseline "+emittedRefPath+" inside subcase "+sub.ID)
 				}
 			} else {
 				req := map[string]any{"method": s.Method, "url": s.Path}
@@ -86,17 +133,22 @@ func (ir *IR) Draft() ([]byte, error) {
 				if len(extracts[j]) > 0 {
 					step["extract"] = extracts[j]
 				}
+				if emittedRefPath != "" {
+					step["validate"] = []map[string]any{
+						{"schema_drift": []any{"$", emittedRefPath}},
+					}
+				}
 			}
 			steps = append(steps, step)
 			comments = append(comments, strings.Join(notes, "\n"))
 		}
 	}
 	if len(steps) == 0 {
-		return nil, errors.New("no business steps to draft")
+		return nil, nil, errors.New("no business steps to draft")
 	}
 	var doc yaml.Node
 	if err := doc.Encode(map[string]any{"config": cfg, "teststeps": steps}); err != nil {
-		return nil, errors.New("cannot build draft")
+		return nil, nil, errors.New("cannot build draft")
 	}
 	for i := 0; i < len(doc.Content); i += 2 {
 		if doc.Content[i].Value == "teststeps" {
@@ -109,7 +161,7 @@ func (ir *IR) Draft() ([]byte, error) {
 	enc := yaml.NewEncoder(&out)
 	enc.SetIndent(2)
 	if enc.Encode(&doc) != nil || enc.Close() != nil {
-		return nil, errors.New("cannot encode draft")
+		return nil, nil, errors.New("cannot encode draft")
 	}
-	return out.Bytes(), nil
+	return out.Bytes(), schemas, nil
 }

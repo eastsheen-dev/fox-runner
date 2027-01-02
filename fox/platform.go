@@ -38,6 +38,7 @@ type PlatformRunConfig struct {
 	HTMLReportOut        string
 	JUnitSuiteName       string
 	JUnitClassName       string
+	JUnitHTTPDetail      JUnitHTTPDetailMode
 	CallbackURL          string
 	CallbackToken        string
 	CallbackTokenFile    string
@@ -64,20 +65,29 @@ func (r *Runner) RunPlatformContext(ctx context.Context, cfg PlatformRunConfig, 
 	// Clone per-invocation Runner state so reusing the same *Runner across
 	// sequential or concurrent platform jobs never leaks variables, RunID, WorkDir, or report paths.
 	exec := r.cloneForExecution()
-	if err := exec.envConfigError(); err != nil {
-		return nil, err
-	}
 
+	// Establish multi-tenant platformMode and enforce its --update-schemas gate
+	// BEFORE toolchain/env capability checks so Go 1.24 and Go 1.25+ return the
+	// exact same ErrConfig tenant policy error.
 	if cfg.TenantID != "" {
 		if strings.TrimSpace(cfg.ProjectID) == "" || strings.TrimSpace(cfg.BusinessModuleID) == "" {
 			return nil, newFoxErrf(ErrConfig, "", "platform mode (tenantId=%q) requires non-empty projectId and businessModuleId", cfg.TenantID)
 		}
 		exec.platformMode = true
+		if exec.updateSchemas {
+			return nil, newFoxErrf(ErrConfig, "", "platform mode does not allow --update-schemas")
+		}
 		if exec.redactor == nil {
 			exec.redactor = NewRedactor(RedactMask, false)
 		} else if exec.redactor.IsOff() {
 			exec.redactor = exec.redactor.CloneWith(RedactMask, nil)
 		}
+	}
+	if strings.TrimSpace(string(cfg.JUnitHTTPDetail)) != "" {
+		exec.WithJUnitHTTPDetail(cfg.JUnitHTTPDetail)
+	}
+	if err := exec.envConfigError(); err != nil {
+		return nil, err
 	}
 	if cfg.CallbackURL != "" {
 		if err := exec.validateCallbackURL(cfg.CallbackURL, cfg.CallbackRequireHTTPS); err != nil {
@@ -108,6 +118,9 @@ func (r *Runner) RunPlatformContext(ctx context.Context, cfg PlatformRunConfig, 
 	if len(cfg.Variables) > 0 {
 		exec.WithPlatformVars(cfg.Variables)
 	}
+	if exec.redactor != nil && len(exec.platformVars) > 0 {
+		exec.redactor.ObserveMap(exec.platformVars)
+	}
 	if cfg.ReportDir != "" {
 		exec.WithReportDir(cfg.ReportDir)
 	}
@@ -123,13 +136,16 @@ func (r *Runner) RunPlatformContext(ctx context.Context, cfg PlatformRunConfig, 
 	if cfg.HTMLReportOut != "" {
 		exec.WithHTMLReportOut(cfg.HTMLReportOut)
 	}
-	if cfg.JUnitSuiteName != "" || cfg.JUnitClassName != "" {
+	if cfg.JUnitSuiteName != "" || cfg.JUnitClassName != "" || exec.redactor != nil {
 		junitOpts := exec.junitReportOpts
 		if cfg.JUnitSuiteName != "" {
 			junitOpts.SuiteName = cfg.JUnitSuiteName
 		}
 		if cfg.JUnitClassName != "" {
 			junitOpts.ClassName = cfg.JUnitClassName
+		}
+		if junitOpts.Redactor == nil {
+			junitOpts.Redactor = exec.redactor
 		}
 		exec.WithJUnitReportOptions(junitOpts)
 	}

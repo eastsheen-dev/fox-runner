@@ -22,6 +22,7 @@ go run ./cmd/foxgen har2ir --in capture.har --include-host api.example.test \
 | `--entrypoints` | 读取清单，并检查同目录注册代码与用例源码。 |
 | `--testcase-dir` | 扫描 Go、YAML、JSON 用例，存在本地清单时一并读取。 |
 | `--emit-draft` | 可选，输出 fox 用例 YAML 骨架。 |
+| `--emit-schemas` | 可选，向指定目录输出零业务值的响应结构基线（`*.schema.json`，需 Go 1.25+），并在 `--emit-draft` 中自动挂载 `schema_drift` 断言。 |
 | `--redact` | 默认 `mask`，可选 `strict`，开启手机号与邮箱保护。 |
 | `--allow-unredacted` | 仅显式搭配 `--redact off` 才可保留未知业务字段，凭据和联系方式仍受保护。 |
 

@@ -72,16 +72,26 @@ type Runner struct {
 	outMu              *sync.Mutex
 	allowWithoutEnv    bool
 	suppressReportHint bool
-	// envRedactErr / envReportFmtErr record invalid FOX_REDACT / FOX_REPORT_FORMAT
+	// envRedactErr / envReportFmtErr / envJUnitDetailErr record invalid FOX_*
 	// values. Runs fail closed with ErrConfig until an explicit With* call
 	// overrides the environment.
-	envRedactErr    error
-	envReportFmtErr error
-	resMu           sync.Mutex
-	lastReport      *RunReport
-	lastHTMLPath    string
-	lastJUnitPath   string
-	sinks           *sinkManager
+	envRedactErr      error
+	envReportFmtErr   error
+	envJUnitDetailErr error
+	junitDetailErr    error
+	// concurrency is the explicit case-level worker count (WithConcurrency or
+	// FOX_CONCURRENCY). Zero defers to envs.json and then to serial execution.
+	concurrency      int
+	concurrencyErr   error
+	updateSchemas    bool
+	updateSchemasErr error
+	schemaTracker    *schemaUpdateTracker
+	onWorkerDone     func(string)
+	resMu            sync.Mutex
+	lastReport       *RunReport
+	lastHTMLPath     string
+	lastJUnitPath    string
+	sinks            *sinkManager
 }
 
 // NewRunner creates a Runner bound to an optional *testing.T.
@@ -109,6 +119,20 @@ func NewRunner(t *testing.T) *Runner {
 		outMu:        &sync.Mutex{},
 		envRedactErr: redErr,
 	}
+	if rawConc := strings.TrimSpace(os.Getenv("FOX_CONCURRENCY")); rawConc != "" {
+		if n, err := parseConcurrencyValue(rawConc); err == nil {
+			r.concurrency = n
+		} else {
+			r.concurrencyErr = newFoxErrf(ErrConfig, "", "invalid FOX_CONCURRENCY: %v", err)
+		}
+	}
+	if rawUpd := strings.TrimSpace(os.Getenv("FOX_UPDATE_SCHEMAS")); rawUpd != "" {
+		if b, err := parseBoolEnvFlag(rawUpd); err == nil {
+			r.updateSchemas = b
+		} else {
+			r.updateSchemasErr = newFoxErrf(ErrConfig, "", "invalid FOX_UPDATE_SCHEMAS: %v", err)
+		}
+	}
 	if rawFmt := strings.TrimSpace(os.Getenv("FOX_REPORT_FORMAT")); rawFmt != "" {
 		if fmts, err := ParseReportFormats(rawFmt); err == nil {
 			if len(fmts) == 0 {
@@ -118,6 +142,13 @@ func NewRunner(t *testing.T) *Runner {
 			}
 		} else {
 			r.envReportFmtErr = err
+		}
+	}
+	if rawDetail := strings.TrimSpace(os.Getenv("FOX_JUNIT_HTTP_DETAIL")); rawDetail != "" {
+		if mode, err := ParseJUnitHTTPDetailMode(rawDetail); err == nil {
+			r.junitReportOpts.HTTPDetail = mode
+		} else {
+			r.envJUnitDetailErr = err
 		}
 	}
 	return r
@@ -202,6 +233,30 @@ func (r *Runner) WithFailurePolicy(policy FailurePolicy) *Runner {
 	return r
 }
 
+// WithConcurrency sets how many cases (scenarios) a suite run executes at the
+// same time. Steps inside one case always run sequentially. n must be between
+// 1 and 64; 1 keeps the original serial behaviour. An explicit value overrides
+// FOX_CONCURRENCY and envs.json. Invalid values fail the run with ErrConfig.
+func (r *Runner) WithConcurrency(n int) *Runner {
+	if n < 1 || n > maxConcurrency {
+		r.concurrency = 0
+		r.concurrencyErr = newFoxErrf(ErrConfig, "", "invalid concurrency %d: must be between 1 and %d", n, maxConcurrency)
+		return r
+	}
+	r.concurrency = n
+	r.concurrencyErr = nil
+	return r
+}
+
+// WithUpdateSchemas toggles recording/updating of response schema baseline files
+// referenced by schema_drift assertions. An explicit call overrides FOX_UPDATE_SCHEMAS.
+// Updating baselines is rejected in platform mode with ErrConfig.
+func (r *Runner) WithUpdateSchemas(enable bool) *Runner {
+	r.updateSchemas = enable
+	r.updateSchemasErr = nil
+	return r
+}
+
 // WithSafeReportOut sets an exact output file path for writing the fox.safe-report/v1 JSON.
 func (r *Runner) WithSafeReportOut(path string) *Runner {
 	r.safeReportOut = strings.TrimSpace(path)
@@ -264,9 +319,44 @@ func (r *Runner) WithReportFormats(formats ...ReportFormat) *Runner {
 	return r
 }
 
-// WithJUnitReportOptions sets optional suite/classname overrides for JUnit XML output.
+// WithJUnitReportOptions sets optional suite/classname overrides and HTTP
+// payload detail level for JUnit XML output. When opts.HTTPDetail is empty, any
+// previously configured HTTPDetail (e.g. from FOX_JUNIT_HTTP_DETAIL or
+// WithJUnitHTTPDetail) is preserved.
 func (r *Runner) WithJUnitReportOptions(opts JUnitReportOptions) *Runner {
+	prevDetail := r.junitReportOpts.HTTPDetail
 	r.junitReportOpts = opts
+	if strings.TrimSpace(string(opts.HTTPDetail)) == "" {
+		r.junitReportOpts.HTTPDetail = prevDetail
+		return r
+	}
+	r.envJUnitDetailErr = nil
+	if parsed, err := ParseJUnitHTTPDetailMode(string(opts.HTTPDetail)); err == nil {
+		r.junitReportOpts.HTTPDetail = parsed
+		r.junitDetailErr = nil
+	} else {
+		r.junitDetailErr = err
+	}
+	return r
+}
+
+// WithJUnitHTTPDetail configures how much HTTP request/response payload detail
+// is embedded into JUnit XML ("failure" by default, "all" for every step, or
+// "none" to omit body/header previews), overriding FOX_JUNIT_HTTP_DETAIL.
+func (r *Runner) WithJUnitHTTPDetail(mode JUnitHTTPDetailMode) *Runner {
+	r.envJUnitDetailErr = nil
+	if strings.TrimSpace(string(mode)) == "" {
+		r.junitDetailErr = nil
+		r.junitReportOpts.HTTPDetail = ""
+		return r
+	}
+	parsed, err := ParseJUnitHTTPDetailMode(string(mode))
+	if err != nil {
+		r.junitDetailErr = err
+		return r
+	}
+	r.junitDetailErr = nil
+	r.junitReportOpts.HTTPDetail = parsed
 	return r
 }
 
@@ -389,6 +479,9 @@ func (r *Runner) cloneForExecution() *Runner {
 	var cpRed *Redactor
 	if r.redactor != nil {
 		cpRed = r.redactor.CloneWith("", nil)
+		if len(cpVars) > 0 {
+			cpRed.ObserveMap(cpVars)
+		}
 	}
 	return &Runner{
 		t:                  r.t,
@@ -418,8 +511,16 @@ func (r *Runner) cloneForExecution() *Runner {
 		allowWithoutEnv:    r.allowWithoutEnv,
 		suppressReportHint: r.suppressReportHint,
 		sinks:              newSinkManager(),
+		schemaTracker:      newSchemaUpdateTracker(),
 		envRedactErr:       r.envRedactErr,
 		envReportFmtErr:    r.envReportFmtErr,
+		concurrency:        r.concurrency,
+		concurrencyErr:     r.concurrencyErr,
+		updateSchemas:      r.updateSchemas,
+		updateSchemasErr:   r.updateSchemasErr,
+		onWorkerDone:       r.onWorkerDone,
+		envJUnitDetailErr:  r.envJUnitDetailErr,
+		junitDetailErr:     r.junitDetailErr,
 	}
 }
 
@@ -488,6 +589,10 @@ func (r *Runner) RunContext(ctx context.Context, cases ...ITestCase) error {
 	pool := newTransportPool()
 	defer pool.closeIdle()
 	defer func() { _ = exec.sinks.closeAll() }()
+	if exec.updateSchemas {
+		exec.schemaTracker.ensureSession()
+	}
+	defer exec.schemaTracker.closeSession()
 
 	started := time.Now()
 	complete := true
@@ -503,15 +608,14 @@ func (r *Runner) RunContext(ctx context.Context, cases ...ITestCase) error {
 	journal, journalOpenErr := openReportJournal(exec.journalReportDir(), report)
 
 	var firstErr error
+	hasAbortErr := false
 	for _, tc := range cases {
 		if tc == nil {
 			continue
 		}
 		if ctxErr := classifyContextErr(ctx); ctxErr != nil {
 			markReportIncomplete(report, ctxErr)
-			if firstErr == nil {
-				firstErr = ctxErr
-			}
+			recordSuiteError(&firstErr, &hasAbortErr, ctxErr, true)
 			break
 		}
 		cfg := tc.GetConfig()
@@ -536,9 +640,7 @@ func (r *Runner) RunContext(ctx context.Context, cases ...ITestCase) error {
 		baseDir := exec.workDir
 		cErr, stop := exec.executeConfiguredCase(ctx, pool, report, journal, tc, cfg.ID, cfg.Name, cfg.Tags, baseDir, env, false)
 		if cErr != nil {
-			if firstErr == nil || isContextAbort(ctx, cErr) {
-				firstErr = cErr
-			}
+			recordSuiteError(&firstErr, &hasAbortErr, cErr, isContextAbort(ctx, cErr))
 			if stop {
 				break
 			}
@@ -559,7 +661,7 @@ func (r *Runner) RunContext(ctx context.Context, cases ...ITestCase) error {
 		firstErr = combineRunAndWriteErr(firstErr, wErr)
 	}
 	r.setLastResults(exec.LastReport(), exec.LastHTMLReportPath(), exec.LastJUnitReportPath())
-	return firstErr
+	return scrubError(exec.redactor, firstErr)
 }
 
 func (r *Runner) executeConfiguredCase(
@@ -775,10 +877,21 @@ func (r *Runner) RunSuiteContext(ctx context.Context, entries []CaseEntry) error
 	if skipDone || err != nil {
 		return err
 	}
+	if skipEntries, gErr := exec.checkProtectedEnvForEntries(env, entries); skipEntries || gErr != nil {
+		return gErr
+	}
+	concurrency, concErr := exec.effectiveConcurrencyForEntries(env, entries)
+	if concErr != nil {
+		return concErr
+	}
 
 	pool := newTransportPool()
 	defer pool.closeIdle()
 	defer func() { _ = exec.sinks.closeAll() }()
+	if exec.updateSchemas {
+		exec.schemaTracker.ensureSession()
+	}
+	defer exec.schemaTracker.closeSession()
 
 	started := time.Now()
 	complete := true
@@ -791,80 +904,16 @@ func (r *Runner) RunSuiteContext(ctx context.Context, entries []CaseEntry) error
 		Success:    true,
 		Complete:   &complete,
 	}
+	if concurrency > 1 {
+		report.Concurrency = concurrency
+	}
 	journal, journalOpenErr := openReportJournal(exec.journalReportDir(), report)
 
 	var firstErr error
-	for _, entry := range entries {
-		if ctxErr := classifyContextErr(ctx); ctxErr != nil {
-			markReportIncomplete(report, ctxErr)
-			if firstErr == nil {
-				firstErr = ctxErr
-			}
-			break
-		}
-		tc, instErr := entry.InstantiateWithBoundary(exec.workspaceBoundaryRoot())
-		if instErr != nil {
-			nowMs := time.Now().UnixMilli()
-			cRep := CaseReport{
-				ID:          entry.ID,
-				Name:        nonEmptyOr(entry.Name, entry.ID),
-				Tags:        append([]string(nil), entry.Tags...),
-				State:       stateForError(instErr),
-				RedactMode:  string(exec.redactor.Mode()),
-				RedactPII:   exec.redactor != nil && exec.redactor.PII(),
-				Error:       instErr.Error(),
-				ErrorKind:   KindOf(instErr),
-				StartedAtMs: nowMs,
-				EndedAtMs:   nowMs,
-			}
-			exec.redactor.RedactCaseReport(&cRep)
-			report.Cases = append(report.Cases, cRep)
-			journal.writeCase(cRep)
-			report.Success = false
-			if firstErr == nil {
-				firstErr = wrapFoxErr(KindOf(instErr), "", fmt.Errorf("case %q: %w", entry.ID, instErr))
-			}
-			if exec.failurePolicy == FailurePolicyStopOnFail {
-				break
-			}
-			continue
-		}
-		if tc == nil {
-			continue
-		}
-		cfg := tc.GetConfig()
-		if ok, allowed := envAllowed(env, entry.Envs, cfg.Envs); !ok {
-			nowMs := time.Now().UnixMilli()
-			cName := cfg.Name
-			if cName == "" {
-				cName = nonEmptyOr(entry.Name, entry.ID)
-			}
-			cRep := CaseReport{
-				ID:          nonEmptyOr(entry.ID, cfg.ID),
-				Name:        cName,
-				Tags:        append([]string(nil), nonEmptySliceOr(cfg.Tags, entry.Tags)...),
-				State:       "skipped",
-				SkipReason:  fmt.Sprintf("env %q not in case envs %v", env, allowed),
-				RedactMode:  string(exec.redactor.Mode()),
-				RedactPII:   exec.redactor != nil && exec.redactor.PII(),
-				StartedAtMs: nowMs,
-				EndedAtMs:   nowMs,
-			}
-			exec.redactor.RedactCaseReport(&cRep)
-			report.Cases = append(report.Cases, cRep)
-			journal.writeCase(cRep)
-			continue
-		}
-		baseDir := resolveSuiteEntryWorkDir(exec.workDir, entry.WorkDir)
-		cErr, stop := exec.executeConfiguredCase(ctx, pool, report, journal, tc, entry.ID, entry.Name, entry.Tags, baseDir, env, true)
-		if cErr != nil {
-			if firstErr == nil || isContextAbort(ctx, cErr) {
-				firstErr = cErr
-			}
-			if stop {
-				break
-			}
-		}
+	if concurrency > 1 {
+		firstErr = exec.runSuiteConcurrent(ctx, concurrency, pool, report, journal, entries, env)
+	} else {
+		firstErr = exec.runSuiteSerial(ctx, pool, report, journal, entries, env)
 	}
 	report.EndedAt = time.Now()
 	report.DurationMs = report.EndedAt.Sub(report.StartedAt).Milliseconds()
@@ -881,7 +930,7 @@ func (r *Runner) RunSuiteContext(ctx context.Context, entries []CaseEntry) error
 		firstErr = combineRunAndWriteErr(firstErr, wErr)
 	}
 	r.setLastResults(exec.LastReport(), exec.LastHTMLReportPath(), exec.LastJUnitReportPath())
-	return firstErr
+	return scrubError(exec.redactor, firstErr)
 }
 
 var (
@@ -927,6 +976,10 @@ func (r *Runner) RunWithParametersContext(ctx context.Context, tc ITestCase, row
 	pool := newTransportPool()
 	defer pool.closeIdle()
 	defer func() { _ = exec.sinks.closeAll() }()
+	if exec.updateSchemas {
+		exec.schemaTracker.ensureSession()
+	}
+	defer exec.schemaTracker.closeSession()
 
 	started := time.Now()
 	complete := true
@@ -1084,7 +1137,7 @@ func (r *Runner) RunWithParametersContext(ctx context.Context, tc ITestCase, row
 		firstErr = combineRunAndWriteErr(firstErr, wErr)
 	}
 	r.setLastResults(exec.LastReport(), exec.LastHTMLReportPath(), exec.LastJUnitReportPath())
-	return firstErr
+	return scrubError(exec.redactor, firstErr)
 }
 
 func (r *Runner) withSubTest(subT *testing.T, fn func()) {
@@ -1338,7 +1391,7 @@ func (r *Runner) checkEnvGuards() (env string, skipped bool, err error) {
 	}
 	if env != "" {
 		env = strings.ToLower(strings.TrimSpace(env))
-		prot, policyErr := checkProtectedEnvForDir(env, r.workDir)
+		prot, policyErr := checkProtectedEnvForDirBounded(env, r.workDir, r.workspaceBoundaryRoot())
 		if policyErr != nil {
 			return "", false, policyErr
 		}
@@ -1351,6 +1404,40 @@ func (r *Runner) checkEnvGuards() (env string, skipped bool, err error) {
 		}
 	}
 	return env, false, nil
+}
+
+func (r *Runner) checkProtectedEnvForEntries(env string, entries []CaseEntry) (skipped bool, err error) {
+	if env == "" {
+		return false, nil
+	}
+	allowedRoot := r.workspaceBoundaryRoot()
+	seen := make(map[string]bool)
+	for _, entry := range entries {
+		d := resolveSuiteEntryWorkDir(r.workDir, entry.WorkDir)
+		if d == "" {
+			d = "."
+		}
+		abs, aErr := filepath.Abs(d)
+		if aErr != nil {
+			abs = filepath.Clean(d)
+		}
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		prot, policyErr := checkProtectedEnvForDirBounded(env, d, allowedRoot)
+		if policyErr != nil {
+			return false, policyErr
+		}
+		if prot && !strings.EqualFold(strings.TrimSpace(r.confirmEnv), env) {
+			if r.t != nil {
+				r.t.Skipf("环境 %q 受保护（protectedEnvs），需显式确认 FOX_CONFIRM_ENV=%s", env, env)
+				return true, nil
+			}
+			return false, newFoxErrf(ErrGate, "", "environment %q is protected; confirm execution with --confirm-env %s or FOX_CONFIRM_ENV=%s", env, env, env)
+		}
+	}
+	return false, nil
 }
 
 func envAllowed(env string, entryEnvs, cfgEnvs []string) (bool, []string) {
@@ -1486,6 +1573,9 @@ func (r *Runner) runCase(
 		scope.warnf = r.logf
 		scope.allowedRoot = r.workspaceBoundaryRoot()
 	}
+	caseRed.ObserveMap(scope.platform)
+	caseRed.ObserveMap(scope.config)
+	caseRed.ObserveMap(scope.session)
 	for _, sf := range cfg.declarativeSupportFiles {
 		if _, err := scope.checkPathBoundary(sf); err != nil {
 			return rep, caseRed, failCase(&rep, started, wrapFoxErr(ErrConfig, "", err))
@@ -1548,6 +1638,7 @@ func (r *Runner) runCase(
 					fMode = clampRedactMode(fMode, floor)
 				}
 				caseRed = caseRed.CloneWith(fMode, piiPtr)
+				caseRed.ObserveMap(r.platformVars)
 			}
 			if parsed.Report.RedactPII != nil {
 				piiVal := *parsed.Report.RedactPII
@@ -1680,8 +1771,9 @@ func (r *Runner) runCase(
 	for _, v := range mergedCookies {
 		caseRed.TrackSecret(v)
 	}
+	steps := tc.GetSteps()
 	scope.aiProviders = effectiveCaseAIProviders(cfg, scope)
-	if err := preflightValidateAISteps(tc, &effectiveCfg, scope, 0); err != nil {
+	if err := preflightValidateAISteps(steps, &effectiveCfg, scope, 0); err != nil {
 		return rep, caseRed, failCase(&rep, started, err)
 	}
 
@@ -1694,9 +1786,12 @@ func (r *Runner) runCase(
 		stop = new(bool)
 		ctx = context.WithValue(ctx, caseStopKey{}, stop)
 	}
+	if r.updateSchemas || stepsUseSchemaDrift(steps) {
+		scope.hasSchemaDrift = true
+	}
 	executedSteps := 0
 	cleanupOnly := false
-	for idx, step := range tc.GetSteps() {
+	for idx, step := range steps {
 		if step == nil || (cleanupOnly && !step.spec().alwaysRun) {
 			continue
 		}
@@ -2001,9 +2096,10 @@ func (r *Runner) runStep(
 	}
 
 	var (
-		resp            *HTTPResponse
-		pendingExtracts []stagedExtract
-		refExports      []string
+		resp                 *HTTPResponse
+		pendingExtracts      []stagedExtract
+		pendingSchemaUpdates []*stagedSchemaUpdate
+		refExports           []string
 	)
 	switch sp.stepType {
 	case StepTypeTestCase:
@@ -2049,11 +2145,9 @@ func (r *Runner) runStep(
 					stepErr = newFoxErrf(ErrConfig, "", "step %q sub-case %q (call chain: %s): missing required input variables: %s",
 						sp.name, subCfg.Name, strings.Join(chain, " -> "), strings.Join(missingReq, ", "))
 				} else {
-					subRep, _, err := r.runCase(ctx, pool, red, limits, subTC, env, childScope, baseURL, caseHeaders, caseCookies)
-					for secret := range childScope.aiSecrets {
-						scope.noteAISecret(secret)
-						red.TrackCredential(secret)
-					}
+					subRep, subRed, err := r.runCase(ctx, pool, red, limits, subTC, env, childScope, baseURL, caseHeaders, caseCookies)
+					red.mergeTrackedSecretsFrom(subRed)
+					propagateChildSchemaSecrets(scope, childScope, red)
 					rep.SubCase = &subRep
 					if len(childScope.warnings) > 0 {
 						rep.Warnings = append(rep.Warnings, childScope.warnings...)
@@ -2090,7 +2184,7 @@ func (r *Runner) runStep(
 			}
 		}
 	case StepTypeRequest:
-		resp, pendingExtracts, stepErr = r.runHTTPStep(ctx, pool, red, limits, sp, cfg, scope, baseURL, caseHeaders, caseCookies, &rep)
+		resp, pendingExtracts, stepErr = r.runHTTPStep(ctx, pool, red, limits, sp, cfg, scope, baseURL, caseHeaders, caseCookies, &rep, &pendingSchemaUpdates)
 	case StepTypeDynamic:
 		if sp.dynamicFn == nil {
 			stepErr = newFoxErrf(ErrConfig, "", "step %q: nil DynamicSteps callback", sp.name)
@@ -2098,6 +2192,8 @@ func (r *Runner) runStep(
 			childSteps, err := invokeDynamicStepsSafe(sp.name, sp.dynamicFn, &DynamicContext{scope: scope})
 			if err != nil {
 				stepErr = err
+			} else if pErr := preflightValidateAISteps(childSteps, cfg, scope, 0); pErr != nil {
+				stepErr = pErr
 			} else {
 				subStart := time.Now()
 				subRep := CaseReport{
@@ -2128,9 +2224,7 @@ func (r *Runner) runStep(
 					}
 					cRep, cErr := r.runStep(ctx, pool, red, limits, ci+1, cs.spec(), cfg, childScope, baseURL, caseHeaders, caseCookies, env)
 					if childScope != scope {
-						for secret := range childScope.aiSecrets {
-							scope.noteAISecret(secret)
-						}
+						propagateChildSchemaSecrets(scope, childScope, red)
 					}
 					if !cRep.omitted || cErr != nil {
 						subRep.Steps = append(subRep.Steps, cRep)
@@ -2194,14 +2288,26 @@ func (r *Runner) runStep(
 		}
 	}
 
-	if stepErr == nil {
-		for _, item := range pendingExtracts {
-			scope.setSessionVar(item.name, item.val)
-			if red.IsSensitiveKey(item.name) {
-				red.TrackSecret(formatScalar(item.val))
+	var schemaTx *schemaStepCommitTx
+	defer func() {
+		if schemaTx != nil {
+			schemaTx.Abort()
+		}
+	}()
+	if len(pendingSchemaUpdates) > 0 {
+		if stepErr != nil {
+			markStagedSchemaUpdatesSkipped(&rep, pendingSchemaUpdates)
+		} else {
+			tx, cErr := r.prepareStagedSchemaCommit(ctx, sp.name, &rep, pendingSchemaUpdates)
+			if cErr != nil {
+				stepErr = cErr
+			} else {
+				schemaTx = tx
 			}
 		}
-	} else {
+	}
+
+	recordFailedStepState := func() {
 		// Failed steps expose only this invocation's staged outputs to diagnostics.
 		// They never commit these values to the business session.
 		if len(diagnosticExtracts) > 0 {
@@ -2215,6 +2321,9 @@ func (r *Runner) runStep(
 		rep.State = stateForError(stepErr)
 		rep.Error = stepErr.Error()
 		rep.ErrorKind = KindOf(stepErr)
+	}
+	if stepErr != nil {
+		recordFailedStepState()
 	}
 
 	if len(sp.sinks) > 0 && (!rep.omitted || stepErr != nil) {
@@ -2239,6 +2348,18 @@ func (r *Runner) runStep(
 				cp.step[item.name] = item.val
 			}
 			sinkScope = &cp
+		} else if stepErr == nil && len(pendingExtracts) > 0 {
+			// Expose staged extractions to SinkOnPass / SinkAlways without committing
+			// them to scope.session until all step side effects succeed.
+			cp := *scope
+			cp.stagedSession = maps.Clone(scope.stagedSession)
+			if cp.stagedSession == nil {
+				cp.stagedSession = make(map[string]any, len(pendingExtracts))
+			}
+			for _, item := range pendingExtracts {
+				cp.stagedSession[item.name] = item.val
+			}
+			sinkScope = &cp
 		}
 		statusLabel := "passed"
 		errText := ""
@@ -2255,15 +2376,42 @@ func (r *Runner) runStep(
 		}
 		for _, sk := range sp.sinks {
 			if sErr := sm.writeRecord(sp.name, sk, sinkScope, r.workDir, scope.allowedRoot, r.platformMode, stepErr == nil, meta); sErr != nil {
+				wasPassing := stepErr == nil
 				if stepErr == nil || KindOf(sErr) == ErrGate {
 					stepErr = sErr
 				} else {
 					stepErr = wrapFoxErr(KindOf(stepErr), sp.name, errors.Join(stepErr, sErr))
 				}
-				rep.State = stateForError(stepErr)
-				rep.Error = stepErr.Error()
-				rep.ErrorKind = KindOf(stepErr)
+				if schemaTx != nil {
+					schemaTx.Abort()
+					schemaTx = nil
+					markStagedSchemaUpdatesSkipped(&rep, pendingSchemaUpdates)
+				}
+				if wasPassing {
+					recordFailedStepState()
+				} else {
+					rep.State = stateForError(stepErr)
+					rep.Error = stepErr.Error()
+					rep.ErrorKind = KindOf(stepErr)
+				}
 				break
+			}
+		}
+	}
+
+	if stepErr == nil && schemaTx != nil {
+		cErr := schemaTx.CommitAndFinalize(ctx, sp.name, pendingSchemaUpdates, r, red)
+		schemaTx = nil
+		if cErr != nil {
+			stepErr = cErr
+			recordFailedStepState()
+		}
+	}
+	if stepErr == nil {
+		for _, item := range pendingExtracts {
+			scope.setSessionVar(item.name, item.val)
+			if red.IsSensitiveKey(item.name) {
+				red.TrackSecret(formatScalar(item.val))
 			}
 		}
 	}
@@ -2315,6 +2463,7 @@ func (r *Runner) effectiveCaseRedactor(cfg *Config, baseDir, env string) (*Redac
 	if r.platformMode && caseRed.IsOff() {
 		caseRed = caseRed.CloneWith(RedactMask, nil)
 	}
+	caseRed.ObserveMap(r.platformVars)
 	if cfg == nil || len(cfg.ConfigFiles) == 0 {
 		return caseRed, true
 	}
@@ -2345,6 +2494,7 @@ func (r *Runner) effectiveCaseRedactor(cfg *Config, baseDir, env string) (*Redac
 					fMode = clampRedactMode(fMode, floor)
 				}
 				caseRed = caseRed.CloneWith(fMode, piiPtr)
+				caseRed.ObserveMap(r.platformVars)
 			}
 			if parsed.Report.RedactPII != nil {
 				piiVal := *parsed.Report.RedactPII
@@ -2415,6 +2565,7 @@ func (r *Runner) runHTTPStep(
 	caseHeaders map[string]string,
 	caseCookies map[string]string,
 	rep *StepReport,
+	outSchemaUpdates *[]*stagedSchemaUpdate,
 ) (outResp *HTTPResponse, outExtracts []stagedExtract, outErr error) {
 	if sp.configErr != nil {
 		return nil, nil, sp.configErr
@@ -2681,6 +2832,18 @@ func (r *Runner) runHTTPStep(
 	for _, v := range stepCookies {
 		red.TrackSecret(v)
 	}
+	parsedReqURL, _ := url.Parse(fullURL)
+	var originScheme, originHost string
+	if parsedReqURL != nil {
+		originScheme = strings.ToLower(parsedReqURL.Scheme)
+		originHost = normalizeOriginHost(originScheme, parsedReqURL.Host)
+	}
+	harvestStepSecrets := r.updateSchemas || !red.IsOff() || (scope != nil && scope.hasSchemaDrift)
+	if harvestStepSecrets {
+		if recordRequestSchemaSecrets(red, scope, parsedReqURL, headers, effectiveCaseCookiesForHarvest(caseCookies, deletedStepHeaders["cookie"] || isAI), stepCookies, bodyBytes, multipartFields) {
+			rep.requestHarvestIncomplete = true
+		}
+	}
 	guard.emit(r, red, rep)
 	recHeaders := maps.Clone(headers)
 	if recHeaders == nil {
@@ -2694,6 +2857,9 @@ func (r *Runner) runHTTPStep(
 	if len(bodyBytes) > 0 {
 		sum := sha256.Sum256(bodyBytes)
 		reqBodySHA256 = hex.EncodeToString(sum[:])
+	}
+	if red.harvestOutgoingRequestSecrets(fullURL, headers, multipartFields, bodyBytes) {
+		rep.requestHarvestIncomplete = true
 	}
 	bodyForStore := displayBody
 	if !red.IsOff() && bodyForStore != "" {
@@ -2718,12 +2884,6 @@ func (r *Runner) runHTTPStep(
 		timeout = sp.timeout
 	} else if isAI && !cfg.hasExplicitTimeout() && timeout < defaultAIStepTimeout {
 		timeout = defaultAIStepTimeout
-	}
-	parsedReqURL, _ := url.Parse(fullURL)
-	var originScheme, originHost string
-	if parsedReqURL != nil {
-		originScheme = strings.ToLower(parsedReqURL.Scheme)
-		originHost = normalizeOriginHost(originScheme, parsedReqURL.Host)
 	}
 	var sessionJar http.CookieJar
 	var activeJar http.CookieJar
@@ -2778,7 +2938,7 @@ func (r *Runner) runHTTPStep(
 		attemptLandedMethod string
 		attemptLandedURL    string
 	)
-	client, cleanupConn, cErr := r.buildStepHTTPClient(pool, timeout, cfg.verifySSL(), effectiveProxy, sp.freshConn, activeJar, isAI, followRedirects, preserveRedirectHeaders, red, originScheme, originHost, hasExplicitHeaderCookie, &attemptRedirects, &attemptLandedMethod, &attemptLandedURL)
+	client, cleanupConn, cErr := r.buildStepHTTPClientWithHarvest(pool, timeout, cfg.verifySSL(), effectiveProxy, sp.freshConn, activeJar, isAI, followRedirects, preserveRedirectHeaders, red, scope, harvestStepSecrets, originScheme, originHost, hasExplicitHeaderCookie, &attemptRedirects, &attemptLandedMethod, &attemptLandedURL)
 	if cErr != nil {
 		return nil, nil, cErr
 	}
@@ -3069,6 +3229,7 @@ func (r *Runner) runHTTPStep(
 		for _, cv := range observedCookies {
 			red.TrackSecret(cv)
 		}
+		red.harvestHTTPResponseHeaderSecrets(httpResp)
 		var aiThExpr any
 		var hasAIThExpr bool
 		for _, vRule := range sp.validators {
@@ -3088,6 +3249,9 @@ func (r *Runner) runHTTPStep(
 			aiThresholdExpr:    aiThExpr,
 			hasAIThresholdExpr: hasAIThExpr,
 			scope:              scope,
+		}
+		if r.updateSchemas || !red.IsOff() || (scope != nil && scope.hasSchemaDrift) {
+			recordResponseSchemaSecrets(red, scope, curResp)
 		}
 		rep.Request.Protocol = httpResp.Proto
 		if len(attemptRedirects) > 0 {
@@ -3198,6 +3362,7 @@ func (r *Runner) runHTTPStep(
 				rep.LoopExchanges = append(rep.LoopExchanges, LoopExchangeRecord{
 					Iteration: iter - 1, Request: rep.Request, Response: rep.Response,
 					Attempts: rep.Attempts, Redirects: rep.Redirects,
+					requestHarvestIncomplete: rep.requestHarvestIncomplete,
 				})
 			}
 			curResp, exErr := doOnce(loopCtx)
@@ -3318,6 +3483,7 @@ func (r *Runner) runHTTPStep(
 
 	// Evaluate ALL assertions (never skip remaining assertions on first failure)
 	var assertErr error
+	var stagedSchemaUpdates []*stagedSchemaUpdate
 	primaryAIAssertion := true
 	for _, rule := range sp.validators {
 		if rule.kind == assertAIScore && primaryAIAssertion {
@@ -3328,10 +3494,29 @@ func (r *Runner) runHTTPStep(
 				rule.expected = th
 			}
 		}
-		rec := evaluateAssertion(rule, resp, scope)
-		rep.Assertions = append(rep.Assertions, rec)
+		var rec AssertionRecord
+		if rule.kind == assertSchemaDrift {
+			var driftWarns []string
+			var stagedUpd *stagedSchemaUpdate
+			rec, driftWarns, stagedUpd = r.evaluateSchemaDriftAssertion(rule, resp, scope, red)
+			for _, w := range driftWarns {
+				rep.Warnings = append(rep.Warnings, w)
+				r.logRedactedf(red, "    [WARN] %s\n", w)
+			}
+			if stagedUpd != nil {
+				stagedUpd.assertIdx = len(rep.Assertions)
+				stagedSchemaUpdates = append(stagedSchemaUpdates, stagedUpd)
+			}
+		} else {
+			rec = evaluateAssertion(rule, resp, scope)
+		}
 		loggedRec := rec
 		red.RedactAssertionRecord(&loggedRec)
+		if !red.IsOff() {
+			rep.Assertions = append(rep.Assertions, loggedRec)
+		} else {
+			rep.Assertions = append(rep.Assertions, rec)
+		}
 		loggedActual := formatLogValue(loggedRec.Actual)
 		loggedExpected := formatLogValue(loggedRec.Expected)
 		if isAI && (red == nil || red.IsOff()) {
@@ -3351,15 +3536,20 @@ func (r *Runner) runHTTPStep(
 	for _, fn := range sp.customAsserts {
 		recs, cErr := invokeCustomAssertSafe(sp.name, fn, resp)
 		if cErr != nil {
+			markStagedSchemaUpdatesSkipped(rep, stagedSchemaUpdates)
 			return resp, stagedExtracts, scrubError(red, cErr)
 		}
 		for _, rec := range recs {
 			if rec.Kind == "" {
 				rec.Kind = "custom"
 			}
-			rep.Assertions = append(rep.Assertions, rec)
 			loggedRec := rec
 			red.RedactAssertionRecord(&loggedRec)
+			if !red.IsOff() {
+				rep.Assertions = append(rep.Assertions, loggedRec)
+			} else {
+				rep.Assertions = append(rep.Assertions, rec)
+			}
 			cLoggedActual := formatLogValue(loggedRec.Actual)
 			cLoggedExpected := formatLogValue(loggedRec.Expected)
 			if isAI && (red == nil || red.IsOff()) {
@@ -3379,10 +3569,15 @@ func (r *Runner) runHTTPStep(
 	}
 
 	if extractErr != nil {
+		markStagedSchemaUpdatesSkipped(rep, stagedSchemaUpdates)
 		return resp, stagedExtracts, scrubError(red, extractErr)
 	}
 	if assertErr != nil {
+		markStagedSchemaUpdatesSkipped(rep, stagedSchemaUpdates)
 		return resp, stagedExtracts, scrubError(red, assertErr)
+	}
+	if outSchemaUpdates != nil && len(stagedSchemaUpdates) > 0 {
+		*outSchemaUpdates = append(*outSchemaUpdates, stagedSchemaUpdates...)
 	}
 	return resp, stagedExtracts, nil
 }
@@ -3405,11 +3600,40 @@ func (r *Runner) buildStepHTTPClient(
 	landedMethod *string,
 	landedURL *string,
 ) (*http.Client, func(), error) {
+	return r.buildStepHTTPClientWithHarvest(pool, timeout, verifySSL, proxyURL, fresh, jar, isAI, followRedirects, preserveRedirectHeaders, red, nil, false, originScheme, originHost, hasExplicitHeaderCookie, redirects, landedMethod, landedURL)
+}
+
+func (r *Runner) buildStepHTTPClientWithHarvest(
+	pool *transportPool,
+	timeout time.Duration,
+	verifySSL bool,
+	proxyURL string,
+	fresh bool,
+	jar http.CookieJar,
+	isAI bool,
+	followRedirects bool,
+	preserveRedirectHeaders bool,
+	red *Redactor,
+	scope *varScope,
+	harvestSecrets bool,
+	originScheme string,
+	originHost string,
+	hasExplicitHeaderCookie bool,
+	redirects *[]RedirectHop,
+	landedMethod *string,
+	landedURL *string,
+) (*http.Client, func(), error) {
 	if isAI {
 		verifySSL, proxyURL, preserveRedirectHeaders = true, "", false
 	}
 	makeCheckRedirect := func(origCheck func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 		return func(req *http.Request, via []*http.Request) error {
+			// Always harvest secrets from the intermediate 3xx response (Set-Cookie,
+			// Location query/userinfo/fragment, custom sensitive headers) BEFORE any
+			// FollowRedirects(false), ErrUseLastResponse, max-hop, or AI guard return.
+			if harvestSecrets {
+				recordRedirectHopSchemaSecrets(red, scope, req.Response, nil)
+			}
 			if isAI && (!isSameOriginURL(req.URL, originScheme, originHost) || req.URL.User != nil) {
 				return errors.New("blocked cross-origin or userinfo AI redirect")
 			}
@@ -3469,6 +3693,9 @@ func (r *Runner) buildStepHTTPClient(
 						}
 					}
 				}
+			}
+			if harvestSecrets {
+				recordRedirectHopSchemaSecrets(red, scope, req.Response, req)
 			}
 			if len(via) > 0 && req.Response != nil && redirects != nil {
 				prev := via[len(via)-1]
@@ -3566,8 +3793,12 @@ func formatStoredResponseBody(raw []byte, totalSize int, captureTruncated bool, 
 	if totalSize < len(raw) {
 		totalSize = len(raw)
 	}
+	safeCT := contentType
+	if !red.IsOff() {
+		safeCT = sanitizePlaceholderMediaType(contentType)
+	}
 	if isBinaryContentType(contentType) || !utf8.Valid(raw) {
-		return fmt.Sprintf("[binary body: content-type=%q size=%d bytes sha256=%s]", contentType, totalSize, shaHex), "binary_summary", false
+		return fmt.Sprintf("[binary body: content-type=%q size=%d bytes sha256=%s]", safeCT, totalSize, shaHex), "binary_summary", false
 	}
 	text := string(raw)
 	if !red.IsOff() {
@@ -3577,7 +3808,7 @@ func formatStoredResponseBody(raw []byte, totalSize int, captureTruncated bool, 
 			looksStructured := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") ||
 				strings.Contains(ctLower, "json") || strings.Contains(ctLower, "application/x-www-form-urlencoded")
 			if looksStructured && !json.Valid([]byte(trimmed)) {
-				return fmt.Sprintf("[redacted truncated body: content-type=%q captured=%d total=%d bytes sha256=%s]", contentType, len(raw), totalSize, shaHex), "redacted_truncated", true
+				return fmt.Sprintf("[redacted truncated body: content-type=%q captured=%d total=%d bytes sha256=%s]", safeCT, len(raw), totalSize, shaHex), "redacted_truncated", true
 			}
 		}
 		text = red.RedactBody(text, contentType)
@@ -4279,11 +4510,12 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 		}
 
 		var (
-			fileBytes   []byte
-			fileName    string
-			sourceLabel string
-			curlTarget  string
-			relFilePath string
+			fileBytes       []byte
+			wireFileName    string
+			displayFileName string
+			sourceLabel     string
+			curlTarget      string
+			relFilePath     string
 		)
 		if part.UseData {
 			fileBytes = part.Data
@@ -4291,19 +4523,23 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 			if totalUploadBytes > defaultMaxRequestFileBytes {
 				return nil, "", "", nil, nil, newFoxErrf(ErrConfig, "", "upload part %q exceeds total max allowed %d bytes", field, defaultMaxRequestFileBytes)
 			}
-			fileName = strings.TrimSpace(part.FileName)
-			if strings.Contains(fileName, "$") {
-				fileName, err = scope.evalString(fileName)
+			wireFileName = strings.TrimSpace(part.FileName)
+			if strings.Contains(wireFileName, "$") {
+				wireFileName, err = scope.evalString(wireFileName)
 				if err != nil {
 					return nil, "", "", nil, nil, fmt.Errorf("upload part %q filename: %w", field, err)
 				}
 			}
-			if fileName == "" {
-				fileName = "upload.bin"
+			if wireFileName == "" {
+				wireFileName = "upload.bin"
+			}
+			displayFileName = extractSafeBaseFileName(wireFileName)
+			if displayFileName == "" {
+				displayFileName = "upload.bin"
 			}
 			sourceLabel = "in-memory"
-			relFilePath = fileName
-			curlTarget = "@" + fileName
+			relFilePath = displayFileName
+			curlTarget = "@" + displayFileName
 		} else {
 			rawPath := strings.TrimSpace(part.FilePath)
 			if rawPath == "" {
@@ -4326,19 +4562,20 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 				return nil, "", "", nil, nil, fmt.Errorf("upload part %q read %q: %w", field, resolvedPath, err)
 			}
 			totalUploadBytes += int64(len(fileBytes))
-			fileName = strings.TrimSpace(part.FileName)
-			if strings.Contains(fileName, "$") {
-				fileName, err = scope.evalString(fileName)
+			wireFileName = strings.TrimSpace(part.FileName)
+			if strings.Contains(wireFileName, "$") {
+				wireFileName, err = scope.evalString(wireFileName)
 				if err != nil {
 					return nil, "", "", nil, nil, fmt.Errorf("upload part %q filename: %w", field, err)
 				}
 			}
-			if fileName == "" {
-				fileName = filepath.Base(resolvedPath)
+			if wireFileName == "" {
+				wireFileName = filepath.Base(resolvedPath)
 			}
-			// Never expose host absolute paths in reports / cURL commands.
-			if filepath.IsAbs(expandedPath) {
-				relFilePath = filepath.Base(expandedPath)
+			displayFileName = safeReportUploadFileName(wireFileName, resolvedPath)
+			// Never expose host absolute paths (Unix, Windows drive, or UNC) in reports / cURL commands.
+			if filepath.IsAbs(expandedPath) || isCrossPlatformAbsPath(expandedPath) {
+				relFilePath = safeReportUploadFileName("", expandedPath)
 			} else {
 				relFilePath = filepath.ToSlash(expandedPath)
 			}
@@ -4354,11 +4591,11 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 			}
 		}
 		if partCT == "" {
-			partCT = detectUploadMIME(fileName, fileBytes)
+			partCT = detectUploadMIME(wireFileName, fileBytes)
 		}
 
 		hdr := make(textproto.MIMEHeader)
-		hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, escapeMultipartQuote(field), escapeMultipartQuote(fileName)))
+		hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, escapeMultipartQuote(field), escapeMultipartQuote(wireFileName)))
 		hdr.Set("Content-Type", partCT)
 		pw, err := mw.CreatePart(hdr)
 		if err != nil {
@@ -4370,13 +4607,13 @@ func buildMultipartRequestBody(sp *stepSpec, scope *varScope) (wireBytes []byte,
 		sum := sha256.Sum256(fileBytes)
 		summaryLines = append(summaryLines, fmt.Sprintf(
 			"-- file  %q: filename=%q content-type=%q size=%d bytes sha256=%s (source=%s)",
-			field, fileName, partCT, len(fileBytes), hex.EncodeToString(sum[:]), sourceLabel,
+			field, displayFileName, partCT, len(fileBytes), hex.EncodeToString(sum[:]), sourceLabel,
 		))
 		curlForms = append(curlForms, fmt.Sprintf("%s=%s;type=%s", field, curlTarget, partCT))
 		fields = append(fields, MultipartFieldRecord{
 			Name:        field,
 			FilePath:    relFilePath,
-			FileName:    fileName,
+			FileName:    displayFileName,
 			ContentType: partCT,
 			IsFile:      true,
 		})
@@ -4602,6 +4839,13 @@ func newGUID32() string {
 	return hex.EncodeToString(b[:])
 }
 
+func effectiveCaseCookiesForHarvest(caseCookies map[string]string, suppress bool) map[string]string {
+	if suppress {
+		return nil
+	}
+	return caseCookies
+}
+
 // envConfigError reports invalid FOX_* environment configuration captured by
 // NewRunner. Runs fail closed instead of silently disabling redaction.
 func (r *Runner) envConfigError() error {
@@ -4610,6 +4854,26 @@ func (r *Runner) envConfigError() error {
 	}
 	if r.envReportFmtErr != nil {
 		return newFoxErrf(ErrConfig, "", "invalid FOX_REPORT_FORMAT: %v", r.envReportFmtErr)
+	}
+	if r.concurrencyErr != nil {
+		return r.concurrencyErr
+	}
+	if r.updateSchemasErr != nil {
+		return r.updateSchemasErr
+	}
+	if r.platformMode && r.updateSchemas {
+		return newFoxErrf(ErrConfig, "", "platform mode does not allow --update-schemas")
+	}
+	if r.updateSchemas {
+		if supErr := checkSchemaUpdateSupported(); supErr != nil {
+			return supErr
+		}
+	}
+	if r.envJUnitDetailErr != nil {
+		return newFoxErrf(ErrConfig, "", "invalid FOX_JUNIT_HTTP_DETAIL: %v", r.envJUnitDetailErr)
+	}
+	if r.junitDetailErr != nil {
+		return r.junitDetailErr
 	}
 	return nil
 }

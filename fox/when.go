@@ -1,6 +1,7 @@
 package fox
 
 import (
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"strings"
@@ -134,6 +135,9 @@ func resolveWhenOperand(scope *varScope, varOrExpr string) (val any, exists bool
 			varName = strings.TrimSpace(varName[1 : len(varName)-1])
 		}
 		if authorIdentOnly(varName) {
+			if scope.isPreflightVarIndeterminate(varName) {
+				return nil, false, "$" + varName, errWhenDeferredPreflight
+			}
 			v, ok := scope.lookupVar(varName)
 			return v, ok, "$" + varName, nil
 		}
@@ -142,6 +146,9 @@ func resolveWhenOperand(scope *varScope, varOrExpr string) (val any, exists bool
 			return nil, false, trimmed, evalErr
 		}
 		return v, true, trimmed, nil
+	}
+	if scope.isPreflightVarIndeterminate(trimmed) {
+		return nil, false, "$" + trimmed, errWhenDeferredPreflight
 	}
 	v, ok := scope.lookupVar(trimmed)
 	return v, ok, "$" + trimmed, nil
@@ -287,12 +294,17 @@ func And(conds ...WhenCondition) WhenCondition {
 			return false, "", newFoxErrf(ErrConfig, "", "fox.And requires at least one condition")
 		}
 		var reasons []string
+		sawDeferred := false
 		for _, c := range list {
 			if c == nil {
 				return false, "", newFoxErrf(ErrConfig, "", "nil condition in fox.And")
 			}
 			ok, r, err := c(scope)
 			if err != nil {
+				if errors.Is(err, errWhenDeferredPreflight) {
+					sawDeferred = true
+					continue
+				}
 				return false, "", err
 			}
 			if !ok {
@@ -301,6 +313,9 @@ func And(conds ...WhenCondition) WhenCondition {
 			if r != "" {
 				reasons = append(reasons, r)
 			}
+		}
+		if sawDeferred {
+			return false, "", errWhenDeferredPreflight
 		}
 		return true, strings.Join(reasons, " && "), nil
 	}
@@ -314,12 +329,17 @@ func Or(conds ...WhenCondition) WhenCondition {
 			return false, "", newFoxErrf(ErrConfig, "", "fox.Or requires at least one condition")
 		}
 		var failReasons []string
+		sawDeferred := false
 		for _, c := range list {
 			if c == nil {
 				return false, "", newFoxErrf(ErrConfig, "", "nil condition in fox.Or")
 			}
 			ok, r, err := c(scope)
 			if err != nil {
+				if errors.Is(err, errWhenDeferredPreflight) {
+					sawDeferred = true
+					continue
+				}
 				return false, "", err
 			}
 			if ok {
@@ -328,6 +348,9 @@ func Or(conds ...WhenCondition) WhenCondition {
 			if r != "" {
 				failReasons = append(failReasons, r)
 			}
+		}
+		if sawDeferred {
+			return false, "", errWhenDeferredPreflight
 		}
 		return false, strings.Join(failReasons, " || "), nil
 	}

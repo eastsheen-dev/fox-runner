@@ -22,6 +22,7 @@ go run ./cmd/foxgen har2ir --in capture.har --include-host api.example.test \
 | `--entrypoints` | Read a manifest and inspect sibling registrations and case sources. |
 | `--testcase-dir` | Scan Go, YAML and JSON cases. Also reads the local manifest if present. |
 | `--emit-draft` | Write an optional fox case skeleton in YAML. |
+| `--emit-schemas` | Write value-free response schema baselines (`*.schema.json`, requires Go 1.25+) to a directory and wire `schema_drift` assertions into `--emit-draft`. |
 | `--redact` | `mask` by default or `strict`. Phone and email protection is on. |
 | `--allow-unredacted` | Required with `--redact off` to retain unknown business fields. Credentials and contact data stay protected. |
 
