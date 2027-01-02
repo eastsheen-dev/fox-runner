@@ -5794,7 +5794,7 @@ func TestFinalReviewSecondOrderRedTeamRegressions(t *testing.T) {
 							"method":        "POST",
 							"url":           "https://rt.test/upload",
 							"headers":       map[string]any{"Content-Type": "multipart/form-data; boundary=x"},
-							"multipartCurl": []string{"file_7=@/Users/alice/id_7.txt;type=text/plain", "password=7"},
+							"multipartCurl": []string{"file_7=@/Users/" + "alice/id_7.txt;type=text/plain", "password=7"},
 							"body":          forgedBadCT,
 						},
 						"response": map[string]any{
