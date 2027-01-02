@@ -24,7 +24,7 @@ var (
 	uuid            = regexp.MustCompile(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
 	unsafeText      = regexp.MustCompile(`(?i)[0-9]{6,}|[^\s/@]+@[^\s/@]+|[a-z0-9_+=/-]{28,}|bearer\s+\S+`)
 	unsafeName      = regexp.MustCompile(`[^A-Za-z0-9_]+`)
-	envKey          = regexp.MustCompile(`(?i)(password|passwd|pwd|phone|mobile|tel$|e_?mail|user_?name|account|v_?code|verify_?code|verification|captcha|sms|otp|pin$|手机号|验证码|密码)`)
+	envKey          = regexp.MustCompile(`(?i)(password|passwd|pwd|phone|mobile|tel$|e_?mail|user_?name|account|openid|unionid|id_?card|ssn|v_?code|verify_?code|verification|captcha|sms|otp|pin$|手机号|验证码|密码)`)
 	opaqueKey       = regexp.MustCompile(`(?i)token|secret|sign(ature)?|authorization|digest|hash|cipher|api[-_]?key|session|cookie|credential`)
 	simple          = regexp.MustCompile(`^[A-Za-z0-9_./:+-]{1,32}$`)
 	primaryKey      = regexp.MustCompile(`(?i)(id|key|no|number|code|serial|name|sn|uuid)$`)
@@ -78,24 +78,27 @@ func linkable(s string) bool {
 	return utf8.RuneCountInString(strings.TrimSpace(s)) >= 4
 }
 
-// walk preserves array indices and numeric precision. Only sanitized keys
-// enter the resulting tree. Leaves from responses are visited, never emitted.
-func walk(v any, loc, key string, depth int, leaf func(string, string, any) any) any {
-	if depth > 48 {
+// walkWithKeyPolicy preserves array indices and numeric precision while
+// transforming or skipping map keys according to mapKey.
+func walkWithKeyPolicy(v any, loc, key string, depth int, mapKey func(string) (string, bool), leaf func(string, string, any) any) any {
+	if depth > 64 {
 		return nil
 	}
 	switch a := v.(type) {
 	case map[string]any:
 		out := map[string]any{}
 		for _, k := range keys(a) {
-			name := safeLabel(k)
-			out[name] = walk(a[k], loc+"."+name, name, depth+1, leaf)
+			name, ok := mapKey(k)
+			if !ok {
+				continue
+			}
+			out[name] = walkWithKeyPolicy(a[k], loc+"."+name, name, depth+1, mapKey, leaf)
 		}
 		return out
 	case []any:
 		out := make([]any, len(a))
 		for i, x := range a {
-			out[i] = walk(x, fmt.Sprintf("%s[%d]", loc, i), key, depth+1, leaf)
+			out[i] = walkWithKeyPolicy(x, fmt.Sprintf("%s[%d]", loc, i), key, depth+1, mapKey, leaf)
 		}
 		return out
 	default:
@@ -208,6 +211,9 @@ func dynamic(s string, t time.Time) string {
 
 func origin(key string, v any, t time.Time, r *fox.Redactor) (string, string) {
 	s := scalar(v)
+	if key == "redacted" {
+		return "signature_or_opaque", ""
+	}
 	switch {
 	case strings.EqualFold(key, "country_code") && len(s) <= 3 && digits.MatchString(s):
 		return "constant", ""
@@ -252,6 +258,11 @@ func observeCredentials(xs []*exchange) func(string) bool {
 	add := func(s string) {
 		if s != "" {
 			values[s] = true
+			if strings.Contains(s, "%") {
+				if u, err := url.PathUnescape(s); err == nil && u != "" && u != s {
+					values[u] = true
+				}
+			}
 		}
 	}
 	r := fox.NewRedactor(fox.RedactStrict, true)
@@ -266,7 +277,7 @@ func observeCredentials(xs []*exchange) func(string) bool {
 	}
 	var visit func(any, bool, int)
 	visit = func(data any, private bool, depth int) {
-		if depth > 48 {
+		if depth > 64 {
 			return
 		}
 		switch v := data.(type) {
@@ -278,19 +289,63 @@ func observeCredentials(xs []*exchange) func(string) bool {
 			for _, value := range v {
 				visit(value, private, depth+1)
 			}
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+				if parsed, ok := decodeJSONString(trimmed); ok {
+					visit(parsed, private, depth+1)
+				}
+			}
+			if private {
+				s := trimmed
+				if scheme, rest, ok := strings.Cut(s, " "); ok && isASCIIAuthSchemeWord(scheme) {
+					add(s)
+					s = strings.TrimSpace(rest)
+				}
+				add(s)
+			}
 		default:
 			if private {
-				s := scalar(v)
-				if len(s) > 7 && strings.EqualFold(s[:7], "Bearer ") {
-					s = s[7:]
+				s := strings.TrimSpace(scalar(v))
+				if scheme, rest, ok := strings.Cut(s, " "); ok && isASCIIAuthSchemeWord(scheme) {
+					add(s)
+					s = strings.TrimSpace(rest)
 				}
 				add(s)
 			}
 		}
 	}
 	for _, x := range xs {
+		fox.HarvestURLStringSecrets(x.rawURL, false, isPrivate, add)
+		fox.HarvestURLStringSecrets(x.redirectURL, false, isPrivate, add)
+		for _, hdrMap := range []map[string][]string{x.allReqHeaders, x.rawHeaderValues, x.allRespHeaders, x.respHeaders} {
+			for k, vals := range hdrMap {
+				if fox.IsURLHeaderName(k) {
+					isRefresh := strings.EqualFold(strings.TrimSpace(k), "Refresh")
+					for _, hv := range vals {
+						fox.HarvestURLStringSecrets(hv, isRefresh, isPrivate, add)
+					}
+				}
+				priv := isPrivate(k)
+				for _, hv := range vals {
+					visit(hv, priv, 0)
+				}
+			}
+		}
 		for k, v := range x.headers {
+			if fox.IsURLHeaderName(k) {
+				fox.HarvestURLStringSecrets(v, strings.EqualFold(strings.TrimSpace(k), "Refresh"), isPrivate, add)
+			}
 			visit(v, isPrivate(k), 0)
+		}
+		for k, vals := range x.rawParamValues {
+			priv := isPrivate(k)
+			for _, pv := range vals {
+				visit(pv, priv, 0)
+			}
+		}
+		for _, cv := range x.rawCookieValues {
+			add(cv)
 		}
 		for _, m := range []map[string]string{x.cookies, x.setCookies} {
 			for _, v := range m {
@@ -300,28 +355,238 @@ func observeCredentials(xs []*exchange) func(string) bool {
 		for _, v := range []any{x.query, x.form, x.body, x.response} {
 			visit(v, false, 0)
 		}
+		fox.HarvestRawBodySecrets(x.rawReqBody, x.rawReqMime, isPrivate, add)
+		fox.HarvestRawBodySecrets(x.rawRespBody, x.rawRespMime, isPrivate, add)
 	}
 	// Compile once. Re-escaping every known credential for every leaf
 	// would make a long capture quadratic in the number of sessions.
 	var pairs []string
+	var shortTokens []string
 	for _, v := range keys(values) {
-		if len(v) >= 4 {
-			pairs = append(pairs, v, "")
-			if e := url.QueryEscape(v); e != v {
-				pairs = append(pairs, e, "")
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			continue
+		}
+		switch strings.ToLower(trimmed) {
+		case "true", "false", "null":
+			continue
+		}
+		if len(trimmed) < 4 {
+			shortTokens = append(shortTokens, trimmed)
+			continue
+		}
+		pairs = append(pairs, trimmed, "")
+		if e := url.QueryEscape(trimmed); e != trimmed {
+			pairs = append(pairs, e, "")
+		}
+	}
+	var replacer *strings.Replacer
+	if len(pairs) > 0 {
+		replacer = strings.NewReplacer(pairs...)
+	}
+	return func(s string) bool {
+		if values[s] || values[strings.TrimSpace(s)] {
+			return true
+		}
+		if s != "" && replacer != nil && len(replacer.Replace(s)) != len(s) {
+			return true
+		}
+		return fox.ContainsStructuredTokenSecret(s, shortTokens)
+	}
+}
+
+func decodeJSONString(text string) (any, bool) {
+	if !json.Valid([]byte(text)) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return nil, false
+	}
+	return v, true
+}
+
+func isASCIIAuthSchemeWord(s string) bool {
+	if len(s) < 3 || len(s) > 24 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// observeIdentityKeys collects user/account/identity field values across ALL
+// exchanges in the HAR capture using fox.IsIdentityFieldName (userid, user_id,
+// uid, login, account_id, username, email, phone, openid, unionid, etc.) so
+// cross-record identity values used as JSON dictionary keys are uniformly
+// folded/excluded across Schema, IR response_summary.fields, and Draft extracts.
+func observeIdentityKeys(xs []*exchange) func(string) bool {
+	values := map[string]bool{}
+	add := func(s string) {
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" {
+			values[s] = true
+			values[trimmed] = true
+		}
+	}
+	var visit func(any, bool, int)
+	visit = func(data any, ident bool, depth int) {
+		if depth > 64 {
+			return
+		}
+		switch v := data.(type) {
+		case map[string]any:
+			for k, child := range v {
+				visit(child, ident || fox.IsIdentityFieldName(k), depth+1)
+			}
+		case []any:
+			for _, child := range v {
+				visit(child, ident, depth+1)
+			}
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+				if parsed, ok := decodeJSONString(trimmed); ok {
+					visit(parsed, ident, depth+1)
+				}
+			}
+			if ident {
+				add(trimmed)
+			}
+		default:
+			if ident {
+				add(scalar(v))
 			}
 		}
 	}
-	replacer := strings.NewReplacer(pairs...)
-	return func(s string) bool { return values[s] || (s != "" && len(replacer.Replace(s)) != len(s)) }
+	for _, x := range xs {
+		fox.HarvestURLStringSecrets(x.rawURL, false, fox.IsIdentityFieldName, add)
+		fox.HarvestURLStringSecrets(x.redirectURL, false, fox.IsIdentityFieldName, add)
+		for _, hdrMap := range []map[string][]string{x.allReqHeaders, x.rawHeaderValues, x.allRespHeaders, x.respHeaders} {
+			for k, vals := range hdrMap {
+				if fox.IsURLHeaderName(k) {
+					isRefresh := strings.EqualFold(strings.TrimSpace(k), "Refresh")
+					for _, hv := range vals {
+						fox.HarvestURLStringSecrets(hv, isRefresh, fox.IsIdentityFieldName, add)
+					}
+				}
+				idKey := fox.IsIdentityFieldName(k)
+				for _, hv := range vals {
+					visit(hv, idKey, 0)
+				}
+			}
+		}
+		for k, v := range x.headers {
+			if fox.IsURLHeaderName(k) {
+				fox.HarvestURLStringSecrets(v, strings.EqualFold(strings.TrimSpace(k), "Refresh"), fox.IsIdentityFieldName, add)
+			}
+			visit(v, fox.IsIdentityFieldName(k), 0)
+		}
+		for k, vals := range x.rawParamValues {
+			idKey := fox.IsIdentityFieldName(k)
+			for _, pv := range vals {
+				visit(pv, idKey, 0)
+			}
+		}
+		for _, v := range []any{x.query, x.form, x.body, x.response} {
+			visit(v, false, 0)
+		}
+		fox.HarvestRawBodySecrets(x.rawReqBody, x.rawReqMime, fox.IsIdentityFieldName, add)
+		fox.HarvestRawBodySecrets(x.rawRespBody, x.rawRespMime, fox.IsIdentityFieldName, add)
+	}
+	var pairs []string
+	var shortTokens []string
+	for _, v := range keys(values) {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			continue
+		}
+		switch strings.ToLower(trimmed) {
+		case "true", "false", "null":
+			continue
+		}
+		if len(trimmed) < 4 {
+			shortTokens = append(shortTokens, trimmed)
+			continue
+		}
+		pairs = append(pairs, trimmed, "")
+		if e := url.QueryEscape(trimmed); e != trimmed {
+			pairs = append(pairs, e, "")
+		}
+	}
+	var replacer *strings.Replacer
+	if len(pairs) > 0 {
+		replacer = strings.NewReplacer(pairs...)
+	}
+	return func(s string) bool {
+		if values[s] || values[strings.TrimSpace(s)] {
+			return true
+		}
+		if s != "" && replacer != nil && len(replacer.Replace(s)) != len(s) {
+			return true
+		}
+		return fox.ContainsStructuredTokenSecret(s, shortTokens)
+	}
 }
 
-func buildFlow(xs []*exchange, cat *coverage, opts Options, containsCredential func(string) bool) Flow {
+func buildFlow(xs []*exchange, cat *coverage, opts Options, containsCredential, containsIdentity func(string) bool) Flow {
 	red := fox.NewRedactor(opts.Redact, true)
 	idx := lineage{}
 	flow := Flow{}
+	containsSensitive := func(s string) bool {
+		return containsCredential(s) || (containsIdentity != nil && containsIdentity(s))
+	}
+	cleanLabel := func(s string) string {
+		if containsSensitive(s) {
+			return "redacted"
+		}
+		return safeLabel(s)
+	}
+	isUnsafeObjectKey := func(k string) bool {
+		return containsSensitive(k) || fox.IsDynamicOrSensitiveSchemaKey(k)
+	}
+	requestKeyPolicy := func(k string) (string, bool) {
+		if isUnsafeObjectKey(k) {
+			return "redacted", true
+		}
+		return cleanLabel(k), true
+	}
+	responseKeyPolicy := func(k string) (string, bool) {
+		if isUnsafeObjectKey(k) || safeLabel(k) == "redacted" {
+			return "", false
+		}
+		return safeLabel(k), true
+	}
 	for i, x := range xs {
-		step := Step{Index: i, Method: x.method, Host: safeLabel(x.host), DurationMS: x.duration, Repeated: x.repeated, Response: ResponseSummary{Status: x.status}, Headers: map[string]string{}}
+		step := Step{Index: i, Method: x.method, Host: cleanLabel(x.host), DurationMS: x.duration, Repeated: x.repeated, Response: ResponseSummary{Status: x.status}, Headers: map[string]string{}}
+		if opts.InferSchemas {
+			for _, sample := range x.priorJSONResponses {
+				rs, sErr := fox.InferResponseSchemaWithKeyGuard(sample, nil, isUnsafeObjectKey)
+				if sErr != nil {
+					if step.responseSchemaErr == nil {
+						step.responseSchemaErr = sErr
+					}
+				} else {
+					step.responseSchema = fox.MergeResponseSchemas(step.responseSchema, rs)
+				}
+			}
+			if x.responseIsJSON {
+				rs, sErr := fox.InferResponseSchemaWithKeyGuard(x.response, nil, isUnsafeObjectKey)
+				if sErr != nil {
+					if step.responseSchemaErr == nil {
+						step.responseSchemaErr = sErr
+					}
+				} else {
+					step.responseSchema = fox.MergeResponseSchemas(step.responseSchema, rs)
+				}
+			}
+		}
 		if step.Repeated > 1 {
 			step.Suggestion = "Use fox loop for polling"
 		}
@@ -332,10 +597,15 @@ func buildFlow(xs []*exchange, cat *coverage, opts Options, containsCredential f
 		// become a source for that same request.
 		next := lineage{}
 		vars := map[string]int{}
-		walk(x.response, "$", "", 0, func(loc, k string, v any) any {
+		walkWithKeyPolicy(x.response, "$", "", 0, responseKeyPolicy, func(loc, k string, v any) any {
 			if loc == "$" {
 				loc = "body"
 				k = "body"
+			}
+			// Never expose response field paths or derive variable names when any
+			// property name along the path contains an observed credential or identity.
+			if containsSensitive(loc) || containsSensitive(k) {
+				return nil
 			}
 			if len(step.Response.Fields) < 3 {
 				step.Response.Fields = append(step.Response.Fields, loc)
@@ -362,7 +632,7 @@ func buildFlow(xs []*exchange, cat *coverage, opts Options, containsCredential f
 		for _, k := range keys(x.setCookies) {
 			val := x.setCookies[k]
 			if linkable(val) {
-				next[val] = append(next[val], source{i, k, "Set-Cookie." + safeLabel(k), "", true})
+				next[val] = append(next[val], source{i, k, "Set-Cookie." + cleanLabel(k), "", true})
 			}
 		}
 		classify := func(loc, key string, v any) any {
@@ -394,7 +664,7 @@ func buildFlow(xs []*exchange, cat *coverage, opts Options, containsCredential f
 			case "client_dynamic":
 				return advice
 			case "constant":
-				if raw == "" || (safeLabel(raw) == raw && red.ScrubText(raw) == raw && !strings.Contains(raw, "$")) {
+				if raw == "" || (!containsSensitive(raw) && safeLabel(raw) == raw && red.ScrubText(raw) == raw && !strings.Contains(raw, "$")) {
 					if number, ok := v.(json.Number); ok {
 						if n, e := number.Int64(); e == nil {
 							return n
@@ -406,7 +676,7 @@ func buildFlow(xs []*exchange, cat *coverage, opts Options, containsCredential f
 					return v
 				}
 			case "unknown":
-				if opts.AllowUnredacted && red.IsOff() && safeLabel(raw) == raw && !cookie {
+				if opts.AllowUnredacted && red.IsOff() && !containsSensitive(raw) && safeLabel(raw) == raw && !cookie {
 					return v
 				}
 			}
@@ -414,33 +684,46 @@ func buildFlow(xs []*exchange, cat *coverage, opts Options, containsCredential f
 		}
 		segments := strings.Split(x.path, "/")
 		for j, seg := range segments {
-			value, _ := url.PathUnescape(seg)
+			baseSeg, matrixPart, hasMatrix := strings.Cut(seg, ";")
+			if hasMatrix {
+				cleanMatrixURL := red.RedactURL("/" + seg)
+				if strings.HasPrefix(cleanMatrixURL, "/") {
+					seg = cleanMatrixURL[1:]
+				}
+				baseSeg, matrixPart, _ = strings.Cut(seg, ";")
+				_ = matrixPart
+			}
+			value, _ := url.PathUnescape(baseSeg)
+			fullUnesc, _ := url.PathUnescape(seg)
 			_, linked := idx.match("id", value, false)
-			if linked || idSegment(value) || containsCredential(value) || strings.ContainsAny(value, "$/@") {
+			if linked || idSegment(value) || containsSensitive(value) || containsSensitive(fullUnesc) || strings.ContainsAny(value, "$/@") {
 				replacement := classify(fmt.Sprintf("path[%d]", j), "id", value)
 				segments[j] = ":id"
 				if s, ok := replacement.(string); ok && strings.HasPrefix(s, "$") {
 					segments[j] = s
 				}
+			} else {
+				segments[j] = seg
 			}
 		}
 		step.Path = strings.Join(segments, "/")
 		for _, k := range keys(x.headers) {
-			name := safeLabel(k)
+			name := cleanLabel(k)
 			step.Headers[name] = fmt.Sprint(classify("headers."+name, name, x.headers[k]))
 		}
 		for _, k := range keys(x.cookies) {
-			classify("cookies."+safeLabel(k), safeLabel(k), x.cookies[k])
+			name := cleanLabel(k)
+			classify("cookies."+name, name, x.cookies[k])
 		}
-		step.Query = walk(x.query, "query", "", 0, classify).(map[string]any)
-		step.Form = walk(x.form, "form", "", 0, classify).(map[string]any)
+		step.Query = walkWithKeyPolicy(x.query, "query", "", 0, requestKeyPolicy, classify).(map[string]any)
+		step.Form = walkWithKeyPolicy(x.form, "form", "", 0, requestKeyPolicy, classify).(map[string]any)
 		if x.body != nil {
-			step.JSON = walk(x.body, "json", "", 0, classify)
+			step.JSON = walkWithKeyPolicy(x.body, "json", "", 0, requestKeyPolicy, classify)
 		}
 		for _, file := range x.uploads {
-			file.Field = safeLabel(file.Field)
+			file.Field = cleanLabel(file.Field)
 			file.Filename = safeLabel(path.Base(strings.ReplaceAll(file.Filename, "\\", "/")))
-			if opaque(file.Filename) || !simple.MatchString(file.Filename) || containsCredential(file.Filename) {
+			if opaque(file.Filename) || !simple.MatchString(file.Filename) || containsSensitive(file.Filename) {
 				file.Filename = "upload.bin"
 			}
 			file.ContentType = safeLabel(strings.Split(file.ContentType, ";")[0])

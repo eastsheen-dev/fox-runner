@@ -36,6 +36,7 @@ const (
 	assertEmpty          assertKind = "empty"
 	assertNotEmpty       assertKind = "not_empty"
 	assertAIScore        assertKind = "ai_score"
+	assertSchemaDrift    assertKind = "schema_drift"
 )
 
 type validatorRule struct {
@@ -212,6 +213,71 @@ func (v *ValidateBuilder) AssertAIScore(minScore any, msg ...string) *ValidateBu
 		kind:        assertAIScore,
 		check:       "ai_score",
 		expected:    minScore,
+		description: desc,
+	})
+	return v
+}
+
+// AssertSchemaDrift asserts that the JSON value selected by check ("$" / "body"
+// for the whole response, or a JSONPath subtree such as "$.data") conforms to
+// the structural baseline stored in baselineFile. Missing required fields,
+// type changes, or container changes fail the assertion; added fields emit a
+// non-blocking [schema-drift] warning on StepReport.Warnings. When
+// Runner.WithUpdateSchemas(true) / --update-schemas is active, the baseline
+// file is generated or merged from the observed response instead.
+func (v *ValidateBuilder) AssertSchemaDrift(check string, baselineFile string, msg ...string) *ValidateBuilder {
+	desc := firstMsg(msg)
+	if desc == "" {
+		desc = "response schema matches baseline"
+	}
+	v.s.validators = append(v.s.validators, validatorRule{
+		kind:        assertSchemaDrift,
+		check:       check,
+		expected:    schemaDriftSpec{filePath: baselineFile},
+		description: desc,
+	})
+	return v
+}
+
+// AssertSchemaDriftStrict behaves like AssertSchemaDrift except that unexpected
+// new fields not present in baselineFile also fail the assertion.
+func (v *ValidateBuilder) AssertSchemaDriftStrict(check string, baselineFile string, msg ...string) *ValidateBuilder {
+	desc := firstMsg(msg)
+	if desc == "" {
+		desc = "response schema strictly matches baseline"
+	}
+	v.s.validators = append(v.s.validators, validatorRule{
+		kind:        assertSchemaDrift,
+		check:       check,
+		expected:    schemaDriftSpec{filePath: baselineFile, strict: true},
+		description: desc,
+	})
+	return v
+}
+
+// AssertSchemaDriftInline asserts that the JSON value selected by check conforms
+// to an in-memory *ResponseSchema baseline without touching the filesystem.
+// An invalid or cyclic inline baseline records a step ErrConfig before any HTTP request executes.
+func (v *ValidateBuilder) AssertSchemaDriftInline(check string, baseline *ResponseSchema, strict bool, msg ...string) *ValidateBuilder {
+	desc := firstMsg(msg)
+	if desc == "" {
+		desc = "response schema matches inline baseline"
+	}
+	spec := schemaDriftSpec{strict: strict}
+	if baseline == nil {
+		spec.initErr = fmt.Errorf("inline response schema is nil")
+	} else if norm, err := baseline.CloneNormalized(); err != nil {
+		spec.initErr = fmt.Errorf("invalid inline response schema: %w", err)
+	} else {
+		spec.inline = norm
+	}
+	if spec.initErr != nil && v.s.configErr == nil {
+		v.s.configErr = spec.initErr
+	}
+	v.s.validators = append(v.s.validators, validatorRule{
+		kind:        assertSchemaDrift,
+		check:       check,
+		expected:    spec,
 		description: desc,
 	})
 	return v

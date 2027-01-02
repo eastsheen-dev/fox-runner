@@ -1,6 +1,7 @@
 package fox
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,25 +26,35 @@ const (
 
 // CaseEntry describes a registered TestCase factory for batch CLI and platform execution.
 type CaseEntry struct {
-	ID       string
-	Name     string
-	Tags     []string
-	Envs     []string
-	WorkDir  string
-	File     string
-	Factory  func() ITestCase
-	FactoryE func() (ITestCase, error)
+	ID         string
+	Name       string
+	Tags       []string
+	Envs       []string
+	WorkDir    string
+	File       string
+	Factory    func() ITestCase
+	FactoryE   func() (ITestCase, error)
+	FactoryCtx func(context.Context) (ITestCase, error)
 }
 
 // Instantiate safely constructs the TestCase for this CaseEntry, returning any
-// FactoryE error or recovered factory panic as a typed FoxError instead of crashing.
+// FactoryE/FactoryCtx error or recovered factory panic as a typed FoxError instead of crashing.
 func (e CaseEntry) Instantiate() (tc ITestCase, err error) {
-	return e.InstantiateWithBoundary("")
+	return e.InstantiateContextWithBoundary(context.Background(), "")
 }
 
 // InstantiateWithBoundary constructs the TestCase while enforcing workspace file
 // boundary containment (allowedRoot) when loading declarative YAML/JSON cases.
 func (e CaseEntry) InstantiateWithBoundary(allowedRoot string) (tc ITestCase, err error) {
+	return e.InstantiateContextWithBoundary(context.Background(), allowedRoot)
+}
+
+// InstantiateContextWithBoundary constructs the TestCase with a cancellation-aware
+// context (passed to FactoryCtx when provided) and workspace boundary enforcement.
+func (e CaseEntry) InstantiateContextWithBoundary(ctx context.Context, allowedRoot string) (tc ITestCase, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer func() {
 		if p := recover(); p != nil {
 			tc = nil
@@ -54,6 +65,14 @@ func (e CaseEntry) InstantiateWithBoundary(allowedRoot string) (tc ITestCase, er
 	case e.File != "" && allowedRoot != "":
 		tc, err = LoadTestCaseFileWithBoundary(e.File, allowedRoot)
 		if err != nil {
+			return nil, wrapFoxErr(ErrConfig, "", err)
+		}
+	case e.FactoryCtx != nil:
+		tc, err = e.FactoryCtx(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, classifyContextErr(ctx)
+			}
 			return nil, wrapFoxErr(ErrConfig, "", err)
 		}
 	case e.FactoryE != nil:
@@ -110,21 +129,22 @@ func (s *Suite) register(entry CaseEntry, allowReplace bool) error {
 	if entry.ID == "" {
 		return fmt.Errorf("fox case entry requires non-empty ID")
 	}
-	if entry.Factory == nil && entry.FactoryE == nil && strings.TrimSpace(entry.File) == "" {
+	if entry.Factory == nil && entry.FactoryE == nil && entry.FactoryCtx == nil && strings.TrimSpace(entry.File) == "" {
 		return fmt.Errorf("fox case entry %q requires non-nil Factory or FactoryE", entry.ID)
 	}
 	if entry.Name == "" {
 		entry.Name = entry.ID
 	}
 	cp := CaseEntry{
-		ID:       entry.ID,
-		Name:     entry.Name,
-		Tags:     append([]string(nil), entry.Tags...),
-		Envs:     append([]string(nil), entry.Envs...),
-		WorkDir:  filepath.Clean(entry.WorkDir),
-		File:     strings.TrimSpace(entry.File),
-		Factory:  entry.Factory,
-		FactoryE: entry.FactoryE,
+		ID:         entry.ID,
+		Name:       entry.Name,
+		Tags:       append([]string(nil), entry.Tags...),
+		Envs:       append([]string(nil), entry.Envs...),
+		WorkDir:    filepath.Clean(entry.WorkDir),
+		File:       strings.TrimSpace(entry.File),
+		Factory:    entry.Factory,
+		FactoryE:   entry.FactoryE,
+		FactoryCtx: entry.FactoryCtx,
 	}
 	if entry.WorkDir == "" {
 		cp.WorkDir = ""
@@ -334,7 +354,11 @@ func isProtectedEnvForDir(env, baseDir string) bool {
 }
 
 func checkProtectedEnvForDir(env, baseDir string) (bool, error) {
-	return envPolicyForDir(env, baseDir, false)
+	return envPolicyForDirBounded(env, baseDir, "", false)
+}
+
+func checkProtectedEnvForDirBounded(env, baseDir, allowedRoot string) (bool, error) {
+	return envPolicyForDirBounded(env, baseDir, allowedRoot, false)
 }
 
 var envIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -353,29 +377,48 @@ func ValidateEnvGate(env, confirmEnv, workDir string) (string, error) {
 }
 
 func envPolicyForDir(env, baseDir string, requireListed bool) (bool, error) {
+	return envPolicyForDirBounded(env, baseDir, "", requireListed)
+}
+
+func envPolicyForDirBounded(env, baseDir, allowedRoot string, requireListed bool) (bool, error) {
 	t := strings.ToLower(strings.TrimSpace(env))
 	if !envIDPattern.MatchString(t) {
 		return false, newFoxErrf(ErrGate, "", "invalid environment identifier %q", env)
 	}
 	registered := IsProtectedEnv(t)
+	if baseDir == "" {
+		baseDir = "."
+	}
 	absStart, err := filepath.Abs(baseDir)
 	if err != nil {
 		return false, newFoxErrf(ErrGate, "", "resolve environment policy directory: %w", err)
 	}
+	var absAllowed string
+	if strings.TrimSpace(allowedRoot) != "" {
+		absAllowed, err = filepath.Abs(allowedRoot)
+		if err != nil {
+			return false, newFoxErrf(ErrGate, "", "resolve environment policy workspace boundary: %w", err)
+		}
+		if bErr := enforceWorkspaceBoundary(absAllowed, absStart); bErr != nil {
+			return false, newFoxErrf(ErrGate, "", "%v", bErr)
+		}
+	}
 	discovered := make(map[string]bool)
 	loadEnvsFile := func(envsFile string) error {
-		info, statErr := os.Stat(envsFile)
-		if statErr != nil {
-			if os.IsNotExist(statErr) {
+		if absAllowed != "" {
+			if bErr := enforceWorkspaceBoundary(absAllowed, envsFile); bErr != nil {
+				return newFoxErrf(ErrGate, "", "env policy %q blocked by workspace boundary: %w", envsFile, bErr)
+			}
+		}
+		raw, readErr := readFileInWorkspace(absAllowed, envsFile)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
 				return nil
 			}
-			return newFoxErrf(ErrGate, "", "stat env policy %q: %w", envsFile, statErr)
-		}
-		if info.IsDir() {
-			return newFoxErrf(ErrGate, "", "env policy %q is a directory, expected JSON file", envsFile)
-		}
-		raw, readErr := os.ReadFile(envsFile)
-		if readErr != nil {
+			info, statErr := os.Stat(envsFile)
+			if statErr == nil && info.IsDir() {
+				return newFoxErrf(ErrGate, "", "env policy %q is a directory, expected JSON file", envsFile)
+			}
 			return newFoxErrf(ErrGate, "", "read env policy %q: %w", envsFile, readErr)
 		}
 		var parsed struct {
@@ -400,13 +443,20 @@ func envPolicyForDir(env, baseDir string, requireListed bool) (bool, error) {
 	}
 	cur := absStart
 	for {
+		if absAllowed != "" && enforceWorkspaceBoundary(absAllowed, cur) != nil {
+			break
+		}
 		if err := loadEnvsFile(filepath.Join(cur, "envs.json")); err != nil {
 			return false, err
 		}
-		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
-			if err := loadEnvsFile(filepath.Join(cur, "testcase", "envs.json")); err != nil {
+		if fileExistsBounded(filepath.Join(cur, "go.mod"), absAllowed) {
+			tcEnvs := filepath.Join(cur, "testcase", "envs.json")
+			if err := loadEnvsFile(tcEnvs); err != nil {
 				return false, err
 			}
+			break
+		}
+		if absAllowed != "" && filepath.Clean(cur) == filepath.Clean(absAllowed) {
 			break
 		}
 		parent := filepath.Dir(cur)

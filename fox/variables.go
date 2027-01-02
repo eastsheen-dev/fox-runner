@@ -24,40 +24,47 @@ import (
 //
 //	step > session (extracted/exported/parameter row) > platform > config > jsonFiles > env
 type varScope struct {
-	envName               string
-	runID                 string
-	baseDir               string
-	allowedRoot           string
-	cookieJar             http.CookieJar
-	dotenv                map[string]string
-	dotenvDir             string
-	jsonFiles             []loadedJSONFile
-	aiProviders           *AIProvidersConfig
-	config                map[string]any
-	session               map[string]any
-	stagedSession         map[string]any
-	lastFailedExtracts    map[string]any
-	pendingRowVars        map[string]any
-	pendingRowVarsLiteral bool
-	activeRows            []ParameterRow
-	step                  map[string]any
-	platform              map[string]any
-	warnf                 func(string, ...any)
-	warnedShadow          map[string]bool
-	callChain             []string
-	subCaseName           string
-	declaredVars          map[string]bool
-	parentKeys            map[string]bool
-	warnedParent          map[string]bool
-	warnings              []string
-	pendingKeys           map[string]bool
-	evaluatingKey         string
-	onReadKeyVal          func(key, val string)
-	whenRed               *Redactor
-	inPreflight           bool
-	guard                 *requestGuard
-	ownSessionWrites      map[string]bool
-	aiSecrets             map[string]bool
+	envName                    string
+	runID                      string
+	baseDir                    string
+	allowedRoot                string
+	cookieJar                  http.CookieJar
+	dotenv                     map[string]string
+	dotenvDir                  string
+	jsonFiles                  []loadedJSONFile
+	aiProviders                *AIProvidersConfig
+	config                     map[string]any
+	session                    map[string]any
+	stagedSession              map[string]any
+	lastFailedExtracts         map[string]any
+	pendingRowVars             map[string]any
+	pendingRowVarsLiteral      bool
+	activeRows                 []ParameterRow
+	step                       map[string]any
+	platform                   map[string]any
+	warnf                      func(string, ...any)
+	warnedShadow               map[string]bool
+	callChain                  []string
+	subCaseName                string
+	declaredVars               map[string]bool
+	parentKeys                 map[string]bool
+	warnedParent               map[string]bool
+	warnings                   []string
+	pendingKeys                map[string]bool
+	evaluatingKey              string
+	onReadKeyVal               func(key, val string)
+	whenRed                    *Redactor
+	inPreflight                bool
+	preflightTaintedVars       map[string]bool
+	preflightAllSessionTainted bool
+	preflightStaticStepVars    map[string]bool
+	guard                      *requestGuard
+	ownSessionWrites           map[string]bool
+	aiSecrets                  map[string]bool
+	schemaSecrets              map[string]bool
+	schemaSecretBudgetExceeded bool
+	schemaSecretScanErr        schemaSecretScanFailure
+	hasSchemaDrift             bool
 }
 
 type loadedJSONFile struct {
@@ -357,6 +364,13 @@ func (s *varScope) cloneForSubCase(explicitVars map[string]any, subCfg *Config) 
 	for k, v := range s.platform {
 		child.platform[k] = deepCloneValue(v)
 	}
+	for sec := range s.schemaSecrets {
+		child.noteSchemaSecret(sec)
+	}
+	if s.schemaSecretBudgetExceeded {
+		child.schemaSecretBudgetExceeded = true
+	}
+	child.hasSchemaDrift = s.hasSchemaDrift
 	child.aiProviders = s.aiProviders.clone()
 	if !isolated {
 		child.jsonFiles = append([]loadedJSONFile(nil), s.jsonFiles...)
@@ -469,6 +483,13 @@ func (s *varScope) cloneIsolatedRowScope() *varScope {
 	for k, v := range s.platform {
 		child.platform[k] = deepCloneValue(v)
 	}
+	for sec := range s.schemaSecrets {
+		child.noteSchemaSecret(sec)
+	}
+	if s.schemaSecretBudgetExceeded {
+		child.schemaSecretBudgetExceeded = true
+	}
+	child.hasSchemaDrift = s.hasSchemaDrift
 	return child
 }
 
@@ -949,6 +970,21 @@ func (s *varScope) noteAISecret(secret string) {
 		s.aiSecrets = make(map[string]bool)
 	}
 	s.aiSecrets[k] = true
+}
+
+func (s *varScope) noteSchemaSecret(secret string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return
+	}
+	if s.schemaSecrets == nil {
+		s.schemaSecrets = make(map[string]bool)
+	}
+	s.schemaSecrets[secret] = true
+	s.schemaSecrets[trimmed] = true
 }
 
 func (s *varScope) noteShadowPlatform(tier, name string) {
@@ -1588,6 +1624,9 @@ func (s *varScope) evalSingleExprWithKey(expr string) (any, string, error) {
 		return val, "", err
 	}
 	// 4. Variable lookup: step > session > platform > config
+	if s.isPreflightVarIndeterminate(expr) {
+		return nil, "", errWhenDeferredPreflight
+	}
 	if val, found := s.lookupVar(expr); found {
 		return val, expr, nil
 	}
@@ -1608,6 +1647,19 @@ func (s *varScope) evalSingleExprWithKey(expr string) (any, string, error) {
 		}
 	}
 	return nil, "", s.undefinedVarError(expr)
+}
+
+func (s *varScope) isPreflightVarIndeterminate(name string) bool {
+	if s == nil || !s.inPreflight || name == "" {
+		return false
+	}
+	if s.preflightStaticStepVars != nil && s.preflightStaticStepVars[name] {
+		return false
+	}
+	if s.preflightAllSessionTainted {
+		return true
+	}
+	return s.preflightTaintedVars != nil && s.preflightTaintedVars[name]
 }
 
 func (s *varScope) undefinedVarError(name string) error {

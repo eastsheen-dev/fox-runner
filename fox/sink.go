@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/eastsheen-dev/fox-runner/fox/internal/catalogbridge"
+	"github.com/eastsheen-dev/fox-runner/fox/internal/fsident"
 )
 
 // SinkTrigger controls when a FileSink writes a record at the end of a step.
@@ -467,20 +468,87 @@ func sanitizeSinkFormulaCell(s string) string {
 const maxOpenSinkHandles = 256
 
 type sinkFileHandle struct {
-	mu        sync.Mutex
-	signature string
-	opened    bool
-	file      *os.File
-	bw        *bufio.Writer
+	mu           sync.Mutex
+	signature    string
+	canonicalKey string
+	opened       bool
+	file         *os.File
+	fileInfo     os.FileInfo
+	bw           *bufio.Writer
 }
 
 type sinkManager struct {
-	mu      sync.Mutex
-	handles map[string]*sinkFileHandle
+	mu          sync.Mutex
+	handles     map[string]*sinkFileHandle
+	openFiles   []*sinkFileHandle
+	outputRoles map[string]string // canonicalPath -> "file_sink" | "schema_baseline"
 }
 
 func newSinkManager() *sinkManager {
-	return &sinkManager{handles: make(map[string]*sinkFileHandle)}
+	return &sinkManager{
+		handles:     make(map[string]*sinkFileHandle),
+		outputRoles: make(map[string]string),
+	}
+}
+
+func isDirCaseInsensitive(realDir string) bool {
+	return fsident.DirTraits(realDir).CaseInsensitive
+}
+
+func canonicalOutputRolePath(absPath string) string {
+	return fsident.CanonicalPath(absPath)
+}
+
+func (m *sinkManager) checkOutputPathRoleLocked(stepName, key, role, displayPath string) error {
+	if m.outputRoles == nil {
+		return nil
+	}
+	if existing, ok := m.outputRoles[key]; ok && existing != role {
+		if stepName != "" {
+			return newFoxErrf(ErrConfig, stepName, "step %q: output path %q conflicts between %s and %s", stepName, displayPath, existing, role)
+		}
+		return newFoxErrf(ErrConfig, "", "output path %q conflicts between %s and %s", displayPath, existing, role)
+	}
+	sep := string(filepath.Separator)
+	for otherKey, otherRole := range m.outputRoles {
+		if otherKey == "" || otherKey == key {
+			continue
+		}
+		if strings.HasPrefix(key, otherKey+sep) || strings.HasPrefix(otherKey, key+sep) {
+			if stepName != "" {
+				return newFoxErrf(ErrConfig, stepName, "step %q: output path %q overlaps directory hierarchy of %s target", stepName, displayPath, otherRole)
+			}
+			return newFoxErrf(ErrConfig, "", "output path %q overlaps directory hierarchy of %s target", displayPath, otherRole)
+		}
+	}
+	return nil
+}
+
+func (m *sinkManager) checkOutputPathRole(stepName, absPath, role, displayPath string) error {
+	if m == nil {
+		return nil
+	}
+	key := canonicalOutputRolePath(absPath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.checkOutputPathRoleLocked(stepName, key, role, displayPath)
+}
+
+func (m *sinkManager) claimOutputPathRole(stepName, absPath, role, displayPath string) error {
+	if m == nil {
+		return nil
+	}
+	key := canonicalOutputRolePath(absPath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkOutputPathRoleLocked(stepName, key, role, displayPath); err != nil {
+		return err
+	}
+	if m.outputRoles == nil {
+		m.outputRoles = make(map[string]string)
+	}
+	m.outputRoles[key] = role
+	return nil
 }
 
 func resolveSinkFilePath(rawPath string, scope *varScope, workDir, allowedRoot string) (string, error) {
@@ -566,6 +634,10 @@ func (m *sinkManager) writeRecord(stepName string, sink FileSink, scope *varScop
 	if err != nil {
 		return err
 	}
+	canonicalKey := canonicalOutputRolePath(absPath)
+	if cErr := m.checkOutputPathRole(stepName, canonicalKey, "file_sink", sink.sinkPath()); cErr != nil {
+		return cErr
+	}
 
 	// Build a temporary child view overlaying built-in `$_step_*` metadata without mutating active step vars.
 	evalScope := scope
@@ -588,18 +660,13 @@ func (m *sinkManager) writeRecord(stepName string, sink FileSink, scope *varScop
 		return wrapFoxErr(ErrConfig, stepName, fmt.Errorf("step %q FileSink(%q): %w", stepName, sink.sinkPath(), err))
 	}
 
-	handle, err := m.getOrCreateHandle(stepName, absPath, sink)
+	handle, err := m.acquireOpenedHandle(stepName, canonicalKey, absPath, allowedRoot, sink)
 	if err != nil {
 		return err
 	}
 
 	handle.mu.Lock()
 	defer handle.mu.Unlock()
-	if !handle.opened {
-		if err := handle.openAndInit(stepName, absPath, allowedRoot, sink); err != nil {
-			return err
-		}
-	}
 	if _, err := handle.bw.Write(rowBytes); err != nil {
 		return newFoxErrf(ErrDelivery, stepName, "step %q FileSink(%q) write: %w", stepName, sink.sinkPath(), err)
 	}
@@ -609,12 +676,160 @@ func (m *sinkManager) writeRecord(stepName string, sink FileSink, scope *varScop
 	return nil
 }
 
-func (m *sinkManager) getOrCreateHandle(stepName, absPath string, sink FileSink) (*sinkFileHandle, error) {
+// acquireOpenedHandle serializes first-time target identity resolution,
+// os.SameFile physical-file deduplication (catching case-insensitive aliases,
+// Unicode NFD/NFC aliases, and hard links without premature O_TRUNC), and header initialization.
+func (m *sinkManager) acquireOpenedHandle(stepName, canonicalKey, absPath, allowedRoot string, sink FileSink) (*sinkFileHandle, error) {
+	sig := sink.sinkConfigSignature()
+	m.mu.Lock()
+	if h, ok := m.handles[canonicalKey]; ok && h.opened {
+		if h.signature != sig {
+			m.mu.Unlock()
+			return nil, newFoxErrf(ErrConfig, stepName, "step %q: conflicting FileSink configuration for output path %q (%s vs %s)", stepName, sink.sinkPath(), sig, h.signature)
+		}
+		m.mu.Unlock()
+		return h, nil
+	}
+	m.mu.Unlock()
+
+	if err := checkSinkTargetRegularAndNotBaseline(stepName, allowedRoot, absPath, sink.sinkPath()); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+		return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink create dir: %w", stepName, err)
+	}
+
+	// Hold m.mu across non-truncating open + os.SameFile physical identity check +
+	// initial Truncate(0) so two aliases racing on first open can NEVER truncate each other.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cErr := m.checkOutputPathRoleLocked(stepName, canonicalKey, "file_sink", sink.sinkPath()); cErr != nil {
+		return nil, cErr
+	}
+	if h, ok := m.handles[canonicalKey]; ok && h.opened {
+		if h.signature != sig {
+			return nil, newFoxErrf(ErrConfig, stepName, "step %q: conflicting FileSink configuration for output path %q (%s vs %s)", stepName, sink.sinkPath(), sig, h.signature)
+		}
+		return h, nil
+	}
+
+	openFlags := os.O_CREATE | os.O_RDWR
+	if sink.sinkAppend() {
+		openFlags = os.O_CREATE | os.O_RDWR | os.O_APPEND
+	}
+	f, err := openInWorkspace(allowedRoot, absPath, openFlags, 0o600)
+	if err != nil {
+		return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink open %q: %w", stepName, sink.sinkPath(), err)
+	}
+	fInfo, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink stat %q: %w", stepName, sink.sinkPath(), statErr)
+	}
+	if !fInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, newFoxErrf(ErrConfig, stepName, "step %q: FileSink target %q must be a regular file (found mode %s)", stepName, sink.sinkPath(), fInfo.Mode().Type())
+	}
+
+	// Physical os.SameFile check against all already-opened handles in this run.
+	for _, existing := range m.openFiles {
+		if existing.fileInfo != nil && os.SameFile(existing.fileInfo, fInfo) {
+			_ = f.Close()
+			if existing.signature != sig {
+				return nil, newFoxErrf(ErrConfig, stepName, "step %q: conflicting FileSink configuration for output path %q (%s vs %s)", stepName, sink.sinkPath(), sig, existing.signature)
+			}
+			m.handles[canonicalKey] = existing
+			if m.outputRoles == nil {
+				m.outputRoles = make(map[string]string)
+			}
+			m.outputRoles[existing.canonicalKey] = "file_sink"
+			m.outputRoles[canonicalKey] = "file_sink"
+			return existing, nil
+		}
+	}
+
+	if len(m.openFiles) >= maxOpenSinkHandles {
+		_ = f.Close()
+		return nil, newFoxErrf(ErrConfig, stepName, "step %q: FileSink exceeded maximum %d distinct output files per run", stepName, maxOpenSinkHandles)
+	}
+
+	if chmodErr := f.Chmod(0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrPermission) && !errors.Is(chmodErr, errors.ErrUnsupported) {
+		_ = f.Close()
+		return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink chmod %q: %w", stepName, sink.sinkPath(), chmodErr)
+	}
+
+	writeHdr := true
+	if !sink.sinkAppend() {
+		if tErr := f.Truncate(0); tErr != nil {
+			_ = f.Close()
+			return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink truncate %q: %w", stepName, sink.sinkPath(), tErr)
+		}
+		if _, sErr := f.Seek(0, io.SeekStart); sErr != nil {
+			_ = f.Close()
+			return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink seek %q: %w", stepName, sink.sinkPath(), sErr)
+		}
+	} else if size := fInfo.Size(); size > 0 {
+		writeHdr = false
+		var last [1]byte
+		if _, rErr := f.ReadAt(last[:], size-1); rErr == nil && last[0] != '\n' {
+			if _, wErr := f.WriteString("\n"); wErr != nil {
+				_ = f.Close()
+				return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink newline %q: %w", stepName, sink.sinkPath(), wErr)
+			}
+		}
+		_, _ = f.Seek(0, io.SeekEnd)
+	}
+
+	bw := bufio.NewWriter(f)
+	if writeHdr {
+		hdrBytes, hErr := sink.sinkFormatHeader()
+		if hErr != nil {
+			_ = f.Close()
+			return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink header %q: %w", stepName, sink.sinkPath(), hErr)
+		}
+		if len(hdrBytes) > 0 {
+			if _, wErr := bw.Write(hdrBytes); wErr != nil {
+				_ = f.Close()
+				return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink write header %q: %w", stepName, sink.sinkPath(), wErr)
+			}
+			if fErr := bw.Flush(); fErr != nil {
+				_ = f.Close()
+				return nil, newFoxErrf(ErrDelivery, stepName, "step %q FileSink flush header %q: %w", stepName, sink.sinkPath(), fErr)
+			}
+		}
+	}
+
+	recomputedKey := canonicalOutputRolePath(absPath)
+	if cErr := m.checkOutputPathRoleLocked(stepName, recomputedKey, "file_sink", sink.sinkPath()); cErr != nil {
+		_ = f.Close()
+		return nil, cErr
+	}
+	h := &sinkFileHandle{
+		signature:    sig,
+		canonicalKey: recomputedKey,
+		opened:       true,
+		file:         f,
+		fileInfo:     fInfo,
+		bw:           bw,
+	}
+	m.handles[canonicalKey] = h
+	m.handles[recomputedKey] = h
+	m.openFiles = append(m.openFiles, h)
+	if m.outputRoles == nil {
+		m.outputRoles = make(map[string]string)
+	}
+	m.outputRoles[canonicalKey] = "file_sink"
+	m.outputRoles[recomputedKey] = "file_sink"
+	return h, nil
+}
+
+func (m *sinkManager) getOrCreateHandle(stepName, canonicalKey string, sink FileSink) (*sinkFileHandle, error) {
 	sig := sink.sinkConfigSignature()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if h, ok := m.handles[absPath]; ok {
+	if h, ok := m.handles[canonicalKey]; ok {
 		if h.signature != sig {
 			return nil, newFoxErrf(ErrConfig, stepName, "step %q: conflicting FileSink configuration for output path %q (%s vs %s)", stepName, sink.sinkPath(), sig, h.signature)
 		}
@@ -623,70 +838,56 @@ func (m *sinkManager) getOrCreateHandle(stepName, absPath string, sink FileSink)
 	if len(m.handles) >= maxOpenSinkHandles {
 		return nil, newFoxErrf(ErrConfig, stepName, "step %q: FileSink exceeded maximum %d distinct output files per run", stepName, maxOpenSinkHandles)
 	}
-	h := &sinkFileHandle{signature: sig}
-	m.handles[absPath] = h
+	h := &sinkFileHandle{signature: sig, canonicalKey: canonicalKey}
+	m.handles[canonicalKey] = h
 	return h, nil
 }
 
-func (h *sinkFileHandle) openAndInit(stepName, absPath, allowedRoot string, sink FileSink) error {
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
-		return newFoxErrf(ErrDelivery, stepName, "step %q FileSink create dir: %w", stepName, err)
+func checkSinkTargetRegularAndNotBaseline(stepName, allowedRoot, absPath, displayPath string) error {
+	lowerBase := strings.ToLower(filepath.Base(absPath))
+	if strings.HasSuffix(lowerBase, ".schema.json") || strings.HasSuffix(lowerBase, ".schema.yaml") || strings.HasSuffix(lowerBase, ".schema.yml") {
+		return newFoxErrf(ErrConfig, stepName, "step %q: FileSink refuses to overwrite schema baseline file %q", stepName, displayPath)
 	}
-	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-	if sink.sinkAppend() {
-		flags = os.O_CREATE | os.O_RDWR | os.O_APPEND
+	// Check Lstat BEFORE opening so FIFOs, symlinks, sockets, devices, and
+	// directories fail closed immediately without blocking on open().
+	lInfo, lErr := os.Lstat(absPath)
+	if os.IsNotExist(lErr) {
+		return nil
 	}
-	f, err := openInWorkspace(allowedRoot, absPath, flags, 0o600)
+	if lErr != nil {
+		return newFoxErrf(ErrDelivery, stepName, "step %q FileSink stat %q: %w", stepName, displayPath, lErr)
+	}
+	if !lInfo.Mode().IsRegular() {
+		return newFoxErrf(ErrConfig, stepName, "step %q: FileSink target %q must be a regular file (found mode %s)", stepName, displayPath, lInfo.Mode().Type())
+	}
+	if lInfo.Size() == 0 || lInfo.Size() > maxSchemaBaselineBytes {
+		return nil
+	}
+	f, err := openInWorkspace(allowedRoot, absPath, os.O_RDONLY, 0)
 	if err != nil {
-		return newFoxErrf(ErrDelivery, stepName, "step %q FileSink open %q: %w", stepName, sink.sinkPath(), err)
+		return nil
 	}
-	if chmodErr := f.Chmod(0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrPermission) && !errors.Is(chmodErr, errors.ErrUnsupported) {
-		_ = f.Close()
-		return newFoxErrf(ErrDelivery, stepName, "step %q FileSink chmod %q: %w", stepName, sink.sinkPath(), chmodErr)
+	defer func() { _ = f.Close() }()
+	info, sErr := f.Stat()
+	if sErr != nil || !info.Mode().IsRegular() || !os.SameFile(lInfo, info) {
+		return newFoxErrf(ErrConfig, stepName, "step %q: FileSink target %q changed concurrently to a non-regular file", stepName, displayPath)
 	}
-
-	writeHdr := true
-	if sink.sinkAppend() {
-		info, statErr := f.Stat()
-		if statErr != nil {
-			_ = f.Close()
-			return newFoxErrf(ErrDelivery, stepName, "step %q FileSink stat %q: %w", stepName, sink.sinkPath(), statErr)
-		}
-		if size := info.Size(); size > 0 {
-			writeHdr = false
-			var last [1]byte
-			if _, rErr := f.ReadAt(last[:], size-1); rErr == nil && last[0] != '\n' {
-				if _, wErr := f.WriteString("\n"); wErr != nil {
-					_ = f.Close()
-					return newFoxErrf(ErrDelivery, stepName, "step %q FileSink newline %q: %w", stepName, sink.sinkPath(), wErr)
-				}
-			}
-			_, _ = f.Seek(0, io.SeekEnd)
+	if info.Size() == 0 || info.Size() > maxSchemaBaselineBytes {
+		return nil
+	}
+	raw, rErr := io.ReadAll(io.LimitReader(f, maxSchemaBaselineBytes+1))
+	if rErr != nil || len(raw) > maxSchemaBaselineBytes {
+		return nil
+	}
+	var top map[string]any
+	if json.Unmarshal(raw, &top) == nil {
+		if ver, ok := top["schema"].(string); ok && ver == ResponseSchemaVersion {
+			return newFoxErrf(ErrConfig, stepName, "step %q: FileSink refuses to overwrite schema baseline file %q", stepName, displayPath)
 		}
 	}
-
-	bw := bufio.NewWriter(f)
-	if writeHdr {
-		hdrBytes, hErr := sink.sinkFormatHeader()
-		if hErr != nil {
-			_ = f.Close()
-			return newFoxErrf(ErrDelivery, stepName, "step %q FileSink header %q: %w", stepName, sink.sinkPath(), hErr)
-		}
-		if len(hdrBytes) > 0 {
-			if _, wErr := bw.Write(hdrBytes); wErr != nil {
-				_ = f.Close()
-				return newFoxErrf(ErrDelivery, stepName, "step %q FileSink write header %q: %w", stepName, sink.sinkPath(), wErr)
-			}
-			if fErr := bw.Flush(); fErr != nil {
-				_ = f.Close()
-				return newFoxErrf(ErrDelivery, stepName, "step %q FileSink flush header %q: %w", stepName, sink.sinkPath(), fErr)
-			}
-		}
+	if verifyExistingBaselineFile(raw) == nil {
+		return newFoxErrf(ErrConfig, stepName, "step %q: FileSink refuses to overwrite schema baseline file %q", stepName, displayPath)
 	}
-
-	h.file = f
-	h.bw = bw
-	h.opened = true
 	return nil
 }
 
@@ -697,6 +898,7 @@ func (m *sinkManager) closeAll() error {
 	m.mu.Lock()
 	handles := m.handles
 	m.handles = make(map[string]*sinkFileHandle)
+	m.openFiles = nil
 	m.mu.Unlock()
 
 	var errs []error
@@ -709,6 +911,9 @@ func (m *sinkManager) closeAll() error {
 		fErr := h.bw.Flush()
 		sErr := h.file.Sync()
 		cErr := h.file.Close()
+		h.opened = false
+		h.file = nil
+		h.bw = nil
 		h.mu.Unlock()
 		if err := errors.Join(fErr, sErr, cErr); err != nil {
 			errs = append(errs, fmt.Errorf("finalize FileSink %q: %w", p, err))

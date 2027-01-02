@@ -21,6 +21,42 @@ fox.NewStep("remove").When(fox.VarNotEmpty("createdId")).DELETE("/items/$created
 
 可使用 [foxgen](../cmd/foxgen/README.zh-CN.md) 生成脱敏 HAR 流程、YAML 草案和 CSV 切片，或直接导入 [har2ir](har2ir/README.zh-CN.md)。
 
+## 并发跑批
+
+批量运行（`RunSuite`、`RunPlatform`、`fox run`）默认串行。开启并发后，多个用例（场景）同时执行；同一用例内的步骤仍严格串行，变量传递不受影响。报告顺序、journal 顺序和返回的首个错误都与串行运行一致；每个用例的控制台日志在其结束时整段输出，不会交错。
+
+并发数按以下优先级取值，范围 1–64，非法值按配置错误（`ErrConfig`）失败：
+
+1. `runner.WithConcurrency(4)` 或 `fox run --concurrency 4`
+2. 环境变量 `FOX_CONCURRENCY=4`（未设置或纯空白字符串视为未配置）
+3. `envs.json` 中的 `concurrency`：先取当前环境的值，再取 `default`；由离用例目录最近、且定义了该字段的文件决定。跨多个业务模块目录统一跑批时，默认取各目录有效并发度的最小值（未配置 `concurrency` 的目录按 `1` 参与计算，可通过 CLI/API/环境变量显式覆盖）
+4. 默认 `1`
+
+```json
+{"protectedEnvs": ["pro"], "concurrency": {"default": 4, "pro": 1}}
+```
+
+共用测试账号或设备的写操作用例，打上 `serial` 标签（忽略大小写）即可独占执行：调度器先等正在运行的用例全部结束，再单独运行它，之后恢复并发。`stop-on-fail` 下，一旦有用例失败就不再启动新用例，已启动的会跑完并写入报告。fox-report JSON 中的 `concurrency` 字段记录实际并发数；`fox.safe-report/v1` 契约保持不变。
+
+## 响应 Schema 漂移校验
+
+`schema_drift`（别名 `schema_match`）针对完整响应 `$` 或任意 JSONPath 子树（如 `$.data`）对比零业务值的结构基线文件（`fox.response-schema/v1`，只含字段路径、JSON 类型与可选标记，可安全入库 Git）。缺失必填字段、类型改变或容器结构变化直接判断言失败；新增字段默认记录非阻断的 `[schema-drift]` 告警（自动按数组通配路径去重并汇入控制台、JSON、HTML 与 JUnit 报告），严格模式（`strict: true` / `AssertSchemaDriftStrict`）下新增字段同样判失败。
+
+```go
+fox.NewStep("detail").GET("/devices/$id").
+    Validate().
+    AssertEqual("$.code", 0).
+    AssertSchemaDrift("$", "schemas/device_detail.schema.json", "响应结构防退化")
+```
+
+```yaml
+validate:
+  - schema_drift: ["$", "schemas/device_detail.schema.json", "响应结构防退化"]
+  - schema_drift: {check: "$.data", file: "schemas/device_data.schema.json", strict: true}
+```
+
+首次运行或接口有意变更时，使用 `fox run --update-schemas`（或 `WithUpdateSchemas(true)`、`FOX_UPDATE_SCHEMAS=1`；原子写基线需 Go 1.25+ `os.Root.Rename`，Go 1.24 支持只读漂移校验）自动录制或跨参数化行/并发用例合并基线，再通过 `git diff` 审查变更；仅当该步骤提取、落盘器与其他断言全部通过时才在工作区 `os.Root` 边界内原子替换基线文件，多租户平台模式禁止写基线。基线路径仅允许静态路径与 `{env}` 占位符（禁止 `$var`），运行时强制执行资源边界（最大深度 64、最大节点数 16,384、单对象最多 256 个静态字段、文件上限 2 MiB）。对于以邮箱、手机号、实体 ID、高基数字典（>256 键）或凭据作为动态对象键名的字典响应，自动收敛为通配字典值结构（`"values"`），保证基线与漂移告警零敏感原文（同时包含 `"fields"` 与 `"values"` 的混合对象仍会检测新增静态字段；仅包含 `"values"` 的纯通配字典允许任意键名并只校验字典值结构）。也可在导入抓包时通过 `foxgen har2ir --emit-draft draft.yaml --emit-schemas schemas/`（需 Go 1.25+）直接离线生成基线并注入断言。
+
 ## 核心能力
 
 - **任意 HTTP/HTTPS 目标地址与连接池复用**：`SetBaseURL` 与 Step 路径支持任意合法 `http://` / `https://` 地址，不做域名白名单限制；内置每次运行级连接池（支持 `WithFreshConnection()`、`WithProxy`/`FOX_PROXY`、`FollowRedirects` 重定向链记录，以及写后非幂等请求禁止自动重放的安全重试门禁，显式 `.Idempotent()` 除外）。
